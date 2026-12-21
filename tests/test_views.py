@@ -315,8 +315,8 @@ class TestInitiateProviderLinkingView:
         return RequestFactory()
 
     def test_linking_without_authentication(self, factory):
-        """Test initiating linking with only an ehr_user_id, no link token or authentication, is refused."""
-        request = factory.get("/api/base/link/withings/?ehr_user_id=test-user")
+        """Test initiating linking with neither a link token nor an ehr_user_id is refused."""
+        request = factory.get("/api/base/link/withings/")
         request.user = MagicMock(is_authenticated=False)
         request.session = {}
         request.META = {}

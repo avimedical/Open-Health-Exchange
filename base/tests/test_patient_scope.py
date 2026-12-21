@@ -1,5 +1,6 @@
 """
-The patient routes serve only the authenticated user, and linking starts from a signed, single-use link.
+The patient routes serve only the authenticated user, and linking starts from a signed, single-use link
+(or, until it is removed, the deprecated ehr_user_id link).
 """
 
 from django.core import signing
@@ -85,23 +86,15 @@ class TestPatientScope(TestCase):
         browser = APIClient()
         browser.force_login(self.patient, backend=MODEL_BACKEND)
 
-        response = browser.get("/api/base/sync/providers/")
+        for path in ("/api/base/sync/providers/", "/api/base/sync/status/"):
+            with self.subTest(path=path):
+                self.assertEqual(browser.get(path).status_code, 401)
 
-        self.assertEqual(response.status_code, 401)
-
-    def test_signed_in_browser_starts_linking_only_with_a_link_token(self):
+    def test_browser_session_does_not_name_the_patient_to_link(self):
         browser = Client()
         browser.force_login(self.patient, backend=MODEL_BACKEND)
 
         response = browser.get("/api/base/link/withings/")
-
-        self.assertEqual(response.status_code, 401)
-        self.assertNotIn("linking_ehr_user_id", browser.session)
-
-    def test_anonymous_caller_cannot_start_linking_for_a_patient(self):
-        browser = Client()
-
-        response = browser.get("/api/base/link/withings/", {"ehr_user_id": "patient-b"})
 
         self.assertEqual(response.status_code, 401)
         self.assertNotIn("linking_ehr_user_id", browser.session)
@@ -191,6 +184,38 @@ class TestProviderLinkToken(TestCase):
                     response = self.client_a.post("/api/base/link/withings/start/", {field: value}, format="json")
 
                     self.assertEqual(response.status_code, 400)
+
+
+class TestDeprecatedLink(TestCase):
+    """App versions released before the signed link open /link/<provider>/?ehr_user_id=...; it works until removed."""
+
+    def setUp(self):
+        EHRUser.objects.create_user(username="patient-a")
+        self.browser = Client()
+
+    def test_old_link_starts_oauth_and_is_logged(self):
+        with self.assertLogs("base.views", "WARNING") as logs:
+            response = self.browser.get(
+                "/api/base/link/withings/",
+                {"ehr_user_id": "patient-a", "success_url": SUCCESS_URL, "error_url": ERROR_URL},
+            )
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response.url, "/social/login/withings/")
+        session = self.browser.session
+        self.assertEqual(session["linking_ehr_user_id"], "patient-a")
+        self.assertEqual(session["linking_success_url"], SUCCESS_URL)
+        self.assertEqual(session["linking_error_url"], ERROR_URL)
+        self.assertIn("Deprecated ehr_user_id link used to start withings linking", logs.output[0])
+
+    def test_old_link_takes_only_app_deeplinks(self):
+        for field in ("success_url", "error_url"):
+            for value in ("https://example.com/done", "avi://oauth/success"):
+                with self.subTest(field=field, value=value):
+                    response = self.browser.get("/api/base/link/withings/", {"ehr_user_id": "patient-a", field: value})
+
+                    self.assertEqual(response.status_code, 400)
+                    self.assertNotIn("linking_ehr_user_id", self.browser.session)
 
 
 class TestDefaultPermission(SimpleTestCase):

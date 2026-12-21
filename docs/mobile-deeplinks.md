@@ -61,7 +61,9 @@ The response holds the path to open, valid once and for 10 minutes:
 ```
 
 The app then opens `https://your-server.com` + `path` in the browser or webview. The user is the one the token
-names; a call without a link token is refused with 401.
+names; a call without a link token is refused with 401. The deprecated
+`/api/base/link/{provider}/?ehr_user_id=...&success_url=...&error_url=...` link of earlier app versions still works,
+with the same `iatros://ohe/` rule, until it is removed.
 
 ### 2. User Completes OAuth
 

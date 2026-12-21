@@ -48,6 +48,13 @@ def _unsupported_provider(provider: str) -> dict:
     return {"error": f"Unsupported provider: {provider}", "supported_providers": SUPPORTED_PROVIDERS}
 
 
+def _deeplink_error(field: str, value) -> str | None:
+    """None when value is empty or an app deeplink under APP_DEEPLINK_PREFIX, else the error to answer with."""
+    if value in (None, "") or (isinstance(value, str) and value.startswith(APP_DEEPLINK_PREFIX)):
+        return None
+    return f"{field} must be an app deeplink starting with {APP_DEEPLINK_PREFIX}"
+
+
 def _deeplink_redirect(url: str) -> HttpResponse:
     """
     Create an HTML response that redirects to a custom URL scheme (deeplink).
@@ -390,14 +397,10 @@ def create_provider_link(request, provider):
     claims = {"u": ehr_user_id, "p": provider, "n": secrets.token_urlsafe(16)}
     for key, field in (("s", "success_url"), ("e", "error_url")):
         value = request.data.get(field)
-        if value in (None, ""):
-            continue
-        if not isinstance(value, str) or not value.startswith(APP_DEEPLINK_PREFIX):
-            return Response(
-                {"error": f"{field} must be an app deeplink starting with {APP_DEEPLINK_PREFIX}"},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-        claims[key] = value
+        if error := _deeplink_error(field, value):
+            return Response({"error": error}, status=status.HTTP_400_BAD_REQUEST)
+        if value:
+            claims[key] = value
 
     link_token = signing.dumps(claims, salt=LINK_TOKEN_SALT)
     path = f"{reverse('initiate-provider-linking', args=[provider])}?{urlencode({'link_token': link_token})}"
@@ -414,12 +417,35 @@ class InitiateProviderLinkingView(View):
         """
         Initiate provider linking for the user the link token names: the path create_provider_link
         returns, /api/base/link/{provider}/?link_token=...
+
+        Deprecated: /api/base/link/{provider}/?ehr_user_id=...&success_url=...&error_url=... still works
+        for app versions released before the signed link, and is logged on each use until it is removed.
         """
         if provider not in SUPPORTED_PROVIDERS:
             return JsonResponse(_unsupported_provider(provider), status=400)
 
         link_token = request.GET.get("link_token")
-        if not link_token:
+        if link_token:
+            try:
+                claims = signing.loads(link_token, salt=LINK_TOKEN_SALT, max_age=LINK_TOKEN_MAX_AGE)
+            except signing.BadSignature:
+                return JsonResponse({"error": "Invalid or expired link token"}, status=403)
+            if claims.get("p") != provider:
+                return JsonResponse({"error": "Link token was issued for another provider"}, status=403)
+            if not cache.add(f"provider-link-token:{claims['n']}", True, LINK_TOKEN_MAX_AGE):
+                return JsonResponse({"error": "Link token was already used"}, status=403)
+            ehr_user_id = claims["u"]
+            success_url = claims.get("s")
+            error_url = claims.get("e")
+        elif request.GET.get("ehr_user_id"):
+            logger.warning(f"Deprecated ehr_user_id link used to start {provider} linking")
+            ehr_user_id = request.GET["ehr_user_id"]
+            success_url = request.GET.get("success_url")
+            error_url = request.GET.get("error_url")
+            for field, value in (("success_url", success_url), ("error_url", error_url)):
+                if error := _deeplink_error(field, value):
+                    return JsonResponse({"error": error}, status=400)
+        else:
             return JsonResponse(
                 {
                     "error": "Authentication required",
@@ -427,17 +453,6 @@ class InitiateProviderLinkingView(View):
                 },
                 status=401,
             )
-        try:
-            claims = signing.loads(link_token, salt=LINK_TOKEN_SALT, max_age=LINK_TOKEN_MAX_AGE)
-        except signing.BadSignature:
-            return JsonResponse({"error": "Invalid or expired link token"}, status=403)
-        if claims.get("p") != provider:
-            return JsonResponse({"error": "Link token was issued for another provider"}, status=403)
-        if not cache.add(f"provider-link-token:{claims['n']}", True, LINK_TOKEN_MAX_AGE):
-            return JsonResponse({"error": "Link token was already used"}, status=403)
-        ehr_user_id = claims["u"]
-        success_url = claims.get("s")
-        error_url = claims.get("e")
 
         if not EHRUser.objects.filter(ehr_user_id=ehr_user_id).exists():
             return JsonResponse({"error": f"EHR user {ehr_user_id} not found"}, status=404)
