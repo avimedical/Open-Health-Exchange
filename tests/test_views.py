@@ -3,13 +3,17 @@ Tests for base views including ProviderViewSet, HealthSyncViewSet, and provider 
 """
 
 import json
+import secrets
 from unittest.mock import MagicMock, patch
 
 import pytest
+from django.core import signing
 from django.test import RequestFactory
-from rest_framework.test import APIRequestFactory
+from rest_framework.exceptions import PermissionDenied
+from rest_framework.test import APIRequestFactory, force_authenticate
 
 from base.views import (
+    LINK_TOKEN_SALT,
     HealthSyncViewSet,
     InitiateProviderLinkingView,
     ProviderLinkErrorView,
@@ -20,6 +24,18 @@ from base.views import (
     trigger_device_sync,
     unlink_provider,
 )
+
+
+def _caller(ehr_user_id="test-user"):
+    """An authenticated EHR user."""
+    return MagicMock(is_authenticated=True, ehr_user_id=ehr_user_id)
+
+
+def _link_token(ehr_user_id="test-user", provider="withings", **claims):
+    """A link token as create_provider_link issues it."""
+    return signing.dumps(
+        {"u": ehr_user_id, "p": provider, "n": secrets.token_urlsafe(8), **claims}, salt=LINK_TOKEN_SALT
+    )
 
 
 class TestDeeplinkRedirect:
@@ -86,32 +102,29 @@ class TestHealthSyncViewSet:
         """Create API request factory."""
         return APIRequestFactory()
 
-    def _wrap_request(self, request):
-        """Wrap Django request to add DRF-style attributes."""
-        # Add query_params attribute for DRF compatibility
-
+    def _wrap_request(self, request, ehr_user_id="test-user"):
+        """Wrap Django request to add DRF-style attributes and the authenticated caller."""
+        request.user = _caller(ehr_user_id)
         if hasattr(request, "GET"):
             request.query_params = request.GET
         if not hasattr(request, "data"):
             request.data = {}
         return request
 
-    def test_status_missing_ehr_user_id(self, factory):
-        """Test status endpoint returns error when ehr_user_id is missing."""
-        request = self._wrap_request(factory.get("/api/base/sync/status/"))
+    def test_status_refuses_another_patients_id(self, factory):
+        """Test status endpoint refuses an ehr_user_id that is not the caller's."""
+        request = self._wrap_request(factory.get("/api/base/sync/status/?ehr_user_id=another-user"))
         viewset = HealthSyncViewSet()
         viewset.action = "status"
         viewset.request = request
         viewset.format_kwarg = None
 
-        response = viewset.status(request)
-
-        assert response.status_code == 400
-        assert "ehr_user_id parameter is required" in response.data["error"]
+        with pytest.raises(PermissionDenied):
+            viewset.status(request)
 
     def test_status_user_not_found(self, factory):
         """Test status endpoint returns 404 for non-existent user."""
-        request = self._wrap_request(factory.get("/api/base/sync/status/?ehr_user_id=nonexistent"))
+        request = self._wrap_request(factory.get("/api/base/sync/status/"), ehr_user_id="nonexistent")
         viewset = HealthSyncViewSet()
         viewset.action = "status"
         viewset.request = request
@@ -183,18 +196,16 @@ class TestHealthSyncViewSet:
         assert "withings" in response.data["providers"]
         assert "fitbit" in response.data["providers"]
 
-    def test_providers_missing_ehr_user_id(self, factory):
-        """Test providers endpoint returns error when ehr_user_id is missing."""
-        request = self._wrap_request(factory.get("/api/base/sync/providers/"))
+    def test_providers_refuses_another_patients_id(self, factory):
+        """Test providers endpoint refuses an ehr_user_id that is not the caller's."""
+        request = self._wrap_request(factory.get("/api/base/sync/providers/?ehr_user_id=another-user"))
         viewset = HealthSyncViewSet()
         viewset.action = "providers"
         viewset.request = request
         viewset.format_kwarg = None
 
-        response = viewset.providers(request)
-
-        assert response.status_code == 400
-        assert "ehr_user_id parameter is required" in response.data["error"]
+        with pytest.raises(PermissionDenied):
+            viewset.providers(request)
 
     def test_providers_returns_connected_providers(self, factory):
         """Test providers endpoint returns connected provider links."""
@@ -223,22 +234,20 @@ class TestHealthSyncViewSet:
         assert "connected_providers" in response.data
         assert response.data["total_providers"] == 0
 
-    def test_devices_missing_ehr_user_id(self, factory):
-        """Test devices endpoint returns error when ehr_user_id is missing."""
-        request = self._wrap_request(factory.get("/api/base/sync/devices/"))
+    def test_devices_refuses_another_patients_id(self, factory):
+        """Test devices endpoint refuses an ehr_user_id that is not the caller's."""
+        request = self._wrap_request(factory.get("/api/base/sync/devices/?ehr_user_id=another-user"))
         viewset = HealthSyncViewSet()
         viewset.action = "devices"
         viewset.request = request
         viewset.format_kwarg = None
 
-        response = viewset.devices(request)
-
-        assert response.status_code == 400
-        assert "ehr_user_id parameter is required" in response.data["error"]
+        with pytest.raises(PermissionDenied):
+            viewset.devices(request)
 
     def test_devices_user_not_found(self, factory):
         """Test devices endpoint returns 404 for non-existent user."""
-        request = self._wrap_request(factory.get("/api/base/sync/devices/?ehr_user_id=nonexistent"))
+        request = self._wrap_request(factory.get("/api/base/sync/devices/"), ehr_user_id="nonexistent")
         viewset = HealthSyncViewSet()
         viewset.action = "devices"
         viewset.request = request
@@ -363,9 +372,9 @@ class TestInitiateProviderLinkingView:
         """Create request factory."""
         return RequestFactory()
 
-    def test_linking_without_ehr_user_id(self, factory):
-        """Test initiating linking without EHR user ID returns error."""
-        request = factory.get("/api/base/link/withings/")
+    def test_linking_without_authentication(self, factory):
+        """Test initiating linking with only an ehr_user_id, no link token or authentication, is refused."""
+        request = factory.get("/api/base/link/withings/?ehr_user_id=test-user")
         request.user = MagicMock(is_authenticated=False)
         request.session = {}
         request.META = {}
@@ -373,9 +382,10 @@ class TestInitiateProviderLinkingView:
         view = InitiateProviderLinkingView()
         response = view.get(request, "withings")
 
-        assert response.status_code == 400
+        assert response.status_code == 401
         data = json.loads(response.content)
-        assert "No EHR user ID provided" in data["error"]
+        assert "Authentication required" in data["error"]
+        assert "linking_ehr_user_id" not in request.session
 
     def test_linking_unsupported_provider(self, factory):
         """Test initiating linking with unsupported provider returns error."""
@@ -393,7 +403,7 @@ class TestInitiateProviderLinkingView:
 
     def test_linking_user_not_found(self, factory):
         """Test initiating linking with non-existent user returns error."""
-        request = factory.get("/api/base/link/withings/?ehr_user_id=nonexistent")
+        request = factory.get("/api/base/link/withings/", {"link_token": _link_token("nonexistent")})
         request.user = MagicMock(is_authenticated=False)
         request.session = {}
         request.META = {}
@@ -412,7 +422,7 @@ class TestInitiateProviderLinkingView:
 
     def test_linking_success_redirects_to_oauth(self, factory):
         """Test successful linking initiation redirects to OAuth flow."""
-        request = factory.get("/api/base/link/withings/?ehr_user_id=test-user")
+        request = factory.get("/api/base/link/withings/", {"link_token": _link_token()})
         request.user = MagicMock(is_authenticated=False)
         # Use a dict with a save method for session
         session_data = {}
@@ -446,9 +456,10 @@ class TestInitiateProviderLinkingView:
         assert request.session.get("linking_provider") == "withings"
 
     def test_linking_with_custom_deeplink_urls(self, factory):
-        """Test linking stores custom deeplink URLs in session."""
+        """Test linking stores the link token's deeplink URLs in session."""
         request = factory.get(
-            "/api/base/link/withings/?ehr_user_id=test-user&success_url=myapp://success&error_url=myapp://error"
+            "/api/base/link/withings/",
+            {"link_token": _link_token(s="myapp://success", e="myapp://error")},
         )
         request.user = MagicMock(is_authenticated=False)
         # Use a dict with a save method for session
@@ -483,8 +494,8 @@ class TestInitiateProviderLinkingView:
         assert request.session.get("linking_error_url") == "myapp://error"
 
     def test_linking_uses_provider_model_deeplinks(self, factory):
-        """Test linking uses deeplink URLs from Provider model when not in query params."""
-        request = factory.get("/api/base/link/withings/?ehr_user_id=test-user")
+        """Test linking uses deeplink URLs from Provider model when the link token has none."""
+        request = factory.get("/api/base/link/withings/", {"link_token": _link_token()})
         request.user = MagicMock(is_authenticated=False)
 
         class MockSession(dict):
@@ -518,9 +529,9 @@ class TestInitiateProviderLinkingView:
         assert request.session.get("linking_error_url") == "myapp://db-error"
 
     def test_linking_query_params_override_provider_model(self, factory):
-        """Test query param deeplinks override Provider model deeplinks."""
-        request = factory.get("/api/base/link/withings/?ehr_user_id=test-user&success_url=myapp://query-success")
-        request.user = MagicMock(is_authenticated=False)
+        """Test query param deeplinks of an authenticated user override Provider model deeplinks."""
+        request = factory.get("/api/base/link/withings/?success_url=myapp://query-success")
+        request.user = _caller()
 
         class MockSession(dict):
             def save(self):
@@ -563,20 +574,27 @@ class TestProviderLinkingStatus:
         """Create API request factory."""
         return APIRequestFactory()
 
-    def test_status_missing_ehr_user_id(self, factory):
-        """Test status returns error when ehr_user_id is missing."""
-        request = factory.get("/api/base/link/withings/status/")
-        request.user = MagicMock(is_authenticated=False)
+    def test_status_requires_authentication(self, factory):
+        """Test status refuses an anonymous caller."""
+        request = factory.get("/api/base/link/withings/status/?ehr_user_id=test-user")
 
         response = provider_linking_status(request, "withings")
 
-        assert response.status_code == 400
-        assert "No EHR user ID provided" in response.data["error"]
+        assert response.status_code == 401
+
+    def test_status_refuses_another_patients_id(self, factory):
+        """Test status refuses an ehr_user_id that is not the caller's."""
+        request = factory.get("/api/base/link/withings/status/?ehr_user_id=another-user")
+        force_authenticate(request, user=_caller())
+
+        response = provider_linking_status(request, "withings")
+
+        assert response.status_code == 403
 
     def test_status_user_not_found(self, factory):
         """Test status returns 404 for non-existent user."""
-        request = factory.get("/api/base/link/withings/status/?ehr_user_id=nonexistent")
-        request.user = MagicMock(is_authenticated=False)
+        request = factory.get("/api/base/link/withings/status/")
+        force_authenticate(request, user=_caller("nonexistent"))
 
         # EHRUser is imported inside the function from base.models
         with patch("base.models.EHRUser") as mock_ehr_user:
@@ -589,8 +607,8 @@ class TestProviderLinkingStatus:
 
     def test_status_returns_link_info(self, factory):
         """Test status returns link information for connected provider."""
-        request = factory.get("/api/base/link/withings/status/?ehr_user_id=test-user")
-        request.user = MagicMock(is_authenticated=False)
+        request = factory.get("/api/base/link/withings/status/")
+        force_authenticate(request, user=_caller())
 
         mock_user = MagicMock()
         mock_link = MagicMock()
@@ -735,22 +753,18 @@ class TestTriggerDeviceSync:
         """Create API request factory."""
         return APIRequestFactory()
 
-    def test_trigger_missing_ehr_user_id(self, factory):
-        """Test trigger returns error when ehr_user_id is missing."""
-        request = factory.post("/api/base/sync/trigger/withings/", {}, format="json")
-        request.user = MagicMock(is_authenticated=False)
-        request.data = {}
+    def test_trigger_requires_authentication(self, factory):
+        """Test trigger refuses an anonymous caller."""
+        request = factory.post("/api/base/sync/trigger/withings/", {"ehr_user_id": "test-user"}, format="json")
 
         response = trigger_device_sync(request, "withings")
 
-        assert response.status_code == 400
-        assert "No EHR user ID provided" in response.data["error"]
+        assert response.status_code == 401
 
     def test_trigger_user_not_found(self, factory):
         """Test trigger returns 404 for non-existent user."""
-        request = factory.post("/api/base/sync/trigger/withings/", {"ehr_user_id": "nonexistent"}, format="json")
-        request.user = MagicMock(is_authenticated=False)
-        request.data = {"ehr_user_id": "nonexistent"}
+        request = factory.post("/api/base/sync/trigger/withings/", {}, format="json")
+        force_authenticate(request, user=_caller("nonexistent"))
 
         # EHRUser is imported inside the function from base.models
         with patch("base.models.EHRUser") as mock_ehr_user:
@@ -764,8 +778,7 @@ class TestTriggerDeviceSync:
     def test_trigger_no_provider_link(self, factory):
         """Test trigger returns 404 when no provider link exists."""
         request = factory.post("/api/base/sync/trigger/withings/", {"ehr_user_id": "test-user"}, format="json")
-        request.user = MagicMock(is_authenticated=False)
-        request.data = {"ehr_user_id": "test-user"}
+        force_authenticate(request, user=_caller())
 
         mock_user = MagicMock()
 
@@ -791,24 +804,18 @@ class TestUnlinkProvider:
         """Create API request factory."""
         return APIRequestFactory()
 
-    def test_unlink_missing_ehr_user_id(self, factory):
-        """Test unlink returns error when ehr_user_id is missing."""
-        request = factory.post("/api/base/unlink/withings/", {}, format="json")
-        request.user = MagicMock(is_authenticated=False)
-        request.data = {}
-        request.query_params = {}
+    def test_unlink_requires_authentication(self, factory):
+        """Test unlink refuses an anonymous caller."""
+        request = factory.post("/api/base/unlink/withings/", {"ehr_user_id": "test-user"}, format="json")
 
         response = unlink_provider(request, "withings")
 
-        assert response.status_code == 400
-        assert "No EHR user ID provided" in response.data["error"]
+        assert response.status_code == 401
 
     def test_unlink_unsupported_provider(self, factory):
         """Test unlink returns error for unsupported provider."""
         request = factory.post("/api/base/unlink/unsupported/", {"ehr_user_id": "test-user"}, format="json")
-        request.user = MagicMock(is_authenticated=False)
-        request.data = {"ehr_user_id": "test-user"}
-        request.query_params = {}
+        force_authenticate(request, user=_caller())
 
         response = unlink_provider(request, "unsupported")
 
@@ -817,10 +824,8 @@ class TestUnlinkProvider:
 
     def test_unlink_user_not_found(self, factory):
         """Test unlink returns 404 for non-existent user."""
-        request = factory.post("/api/base/unlink/withings/", {"ehr_user_id": "nonexistent"}, format="json")
-        request.user = MagicMock(is_authenticated=False)
-        request.data = {"ehr_user_id": "nonexistent"}
-        request.query_params = {}
+        request = factory.post("/api/base/unlink/withings/", {}, format="json")
+        force_authenticate(request, user=_caller("nonexistent"))
 
         with patch("base.views.EHRUser") as mock_ehr_user:
             mock_ehr_user.DoesNotExist = Exception
@@ -833,9 +838,7 @@ class TestUnlinkProvider:
     def test_unlink_success(self, factory):
         """Test successful provider unlinking."""
         request = factory.post("/api/base/unlink/withings/", {"ehr_user_id": "test-user"}, format="json")
-        request.user = MagicMock(is_authenticated=False)
-        request.data = {"ehr_user_id": "test-user"}
-        request.query_params = {}
+        force_authenticate(request, user=_caller())
 
         mock_user = MagicMock()
 
@@ -859,9 +862,7 @@ class TestUnlinkProvider:
     def test_unlink_no_connection_found(self, factory):
         """Test unlink returns 404 when no connection exists."""
         request = factory.post("/api/base/unlink/withings/", {"ehr_user_id": "test-user"}, format="json")
-        request.user = MagicMock(is_authenticated=False)
-        request.data = {"ehr_user_id": "test-user"}
-        request.query_params = {}
+        force_authenticate(request, user=_caller())
 
         mock_user = MagicMock()
 
@@ -885,9 +886,7 @@ class TestUnlinkProvider:
     def test_unlink_cleans_up_orphan_link(self, factory):
         """Test unlink cleans up orphan ProviderLink when UserSocialAuth doesn't exist."""
         request = factory.post("/api/base/unlink/withings/", {"ehr_user_id": "test-user"}, format="json")
-        request.user = MagicMock(is_authenticated=False)
-        request.data = {"ehr_user_id": "test-user"}
-        request.query_params = {}
+        force_authenticate(request, user=_caller())
 
         mock_user = MagicMock()
         mock_orphan_link = MagicMock()

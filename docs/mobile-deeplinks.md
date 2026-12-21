@@ -23,10 +23,11 @@ These URLs will be used for all OAuth flows for that provider unless overridden 
 
 ### Method 2: Per-Request Configuration
 
-Override deeplink URLs on a per-request basis using query parameters:
+Override deeplink URLs per request in the body of the authenticated start call (see below):
 
 ```
-GET /api/base/link/{provider}/?ehr_user_id=123&success_url=myapp://success&error_url=myapp://error
+POST /api/base/link/{provider}/start/
+{"success_url": "myapp://success", "error_url": "myapp://error"}
 ```
 
 This is useful when:
@@ -38,16 +39,27 @@ This is useful when:
 
 ### 1. Initiate OAuth Flow
 
-Mobile app opens browser/webview with:
+The browser carries no bearer token, so the app first asks for a signed link with the user's token:
 
 ```
-https://your-server.com/api/base/link/withings/?ehr_user_id=USER_ID&success_url=myapp://oauth/success&error_url=myapp://oauth/error
+POST https://your-server.com/api/base/link/withings/start/
+Authorization: Bearer <access token>
+
+{"success_url": "myapp://oauth/success", "error_url": "myapp://oauth/error"}
 ```
 
-Query parameters:
-- `ehr_user_id` (required): EHR user identifier
-- `success_url` (optional): Custom success deeplink
-- `error_url` (optional): Custom error deeplink
+Body (all optional):
+- `success_url`: Custom success deeplink
+- `error_url`: Custom error deeplink
+
+The response holds the path to open, valid once and for 10 minutes:
+
+```json
+{"path": "/api/base/link/withings/?link_token=...", "expires_in": 600}
+```
+
+The app then opens `https://your-server.com` + `path` in the browser or webview. The user is the one the token
+names; a plain `?ehr_user_id=` is refused with 401.
 
 ### 2. User Completes OAuth
 
@@ -294,11 +306,14 @@ This ensures backward compatibility with existing integrations.
 ## Example: Complete Mobile Flow
 
 ```javascript
-// 1. Mobile app initiates OAuth
-const oauthUrl = `https://api.example.com/api/base/link/withings/?` +
-  `ehr_user_id=${userId}&` +
-  `success_url=myapp://oauth/success&` +
-  `error_url=myapp://oauth/error`;
+// 1. Mobile app asks for a signed link with the user's access token
+const response = await fetch('https://api.example.com/api/base/link/withings/start/', {
+  method: 'POST',
+  headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+  body: JSON.stringify({ success_url: 'myapp://oauth/success', error_url: 'myapp://oauth/error' }),
+});
+const { path } = await response.json();
+const oauthUrl = `https://api.example.com${path}`;
 
 // Open in system browser or in-app browser
 Linking.openURL(oauthUrl);

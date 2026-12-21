@@ -128,8 +128,11 @@ GET /api/base/providers/capabilities/
 GET /api/base/sync/status/?ehr_user_id={user_id}&provider={provider}
 ```
 
+All `/api/base/sync/` and `/api/base/link/` routes act for the authenticated user (OIDC bearer token).
+`ehr_user_id` is optional; one that is not the caller's own gets 403, and a request without authentication gets 401.
+
 **Parameters:**
-- `ehr_user_id` (required): EHR user identifier
+- `ehr_user_id` (optional): must be the authenticated user's own EHR user identifier
 - `provider` (optional): Specific provider (withings, fitbit)
 
 **Response (Single Provider):**
@@ -221,13 +224,26 @@ Content-Type: application/json
 
 #### Initiate Provider Linking
 
+The app asks for a signed, single-use link (valid 10 minutes) with the user's token, then opens it in the browser:
+
 ```http
-GET /api/base/link/{provider}/?ehr_user_id={user_id}
+POST /api/base/link/{provider}/start/
+Authorization: Bearer <access token>
+
+{"success_url": "myapp://oauth/success", "error_url": "myapp://oauth/error"}
+```
+
+```json
+{"path": "/api/base/link/withings/?link_token=...", "expires_in": 600}
+```
+
+```http
+GET /api/base/link/{provider}/?link_token={link_token}
 ```
 
 **Parameters:**
 - `provider` (required): Provider type (withings, fitbit)
-- `ehr_user_id` (required): EHR user identifier
+- `link_token` (required unless the request is authenticated): from the start call above
 
 **Response:**
 ```http

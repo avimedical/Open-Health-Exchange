@@ -92,7 +92,7 @@ class HealthDataCapabilitiesSerializer(serializers.Serializer):
 class DeviceSyncRequestSerializer(BaseHealthDataSerializer):
     """Serializer for device sync requests"""
 
-    ehr_user_id = BaseHealthDataSerializer.get_ehr_user_id_field()
+    ehr_user_id = serializers.CharField(max_length=100, required=False)
     provider = BaseHealthDataSerializer.get_provider_field()
 
     def validate_ehr_user_id(self, value):

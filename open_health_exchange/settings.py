@@ -102,6 +102,7 @@ REST_FRAMEWORK = {
         "rest_framework.authentication.TokenAuthentication",
         "rest_framework.authentication.SessionAuthentication",  # for browsable API
     ],
+    "DEFAULT_PERMISSION_CLASSES": ["rest_framework.permissions.IsAuthenticated"],
     # Add this to ensure templates are searched in the appropriate directories
     "TEMPLATE_DIRS": [os.path.join(BASE_DIR, "templates")],
     # Set a default format for responses

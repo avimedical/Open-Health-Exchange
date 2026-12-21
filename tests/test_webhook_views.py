@@ -6,7 +6,7 @@ import json
 from unittest.mock import MagicMock, patch
 
 import pytest
-from rest_framework.test import APIRequestFactory
+from rest_framework.test import APIRequestFactory, force_authenticate
 
 from webhooks.views import (
     WebhookMetrics,
@@ -480,6 +480,7 @@ class TestDebugWithingsSubscriptions:
     def test_missing_user_id(self, factory):
         """Test endpoint returns error when user_id missing."""
         request = factory.get("/webhooks/debug/withings/subscriptions/")
+        force_authenticate(request, user=MagicMock(is_staff=True))
 
         response = debug_withings_subscriptions(request)
 
@@ -489,6 +490,7 @@ class TestDebugWithingsSubscriptions:
     def test_user_not_found(self, factory):
         """Test endpoint returns 404 for non-existent user."""
         request = factory.get("/webhooks/debug/withings/subscriptions/?user_id=nonexistent")
+        force_authenticate(request, user=MagicMock(is_staff=True))
 
         # EHRUser is imported inside the function from base.models
         with patch("base.models.EHRUser") as mock_ehr_user:
@@ -502,6 +504,7 @@ class TestDebugWithingsSubscriptions:
     def test_user_not_connected_to_withings(self, factory):
         """Test endpoint returns 404 when user not connected to Withings."""
         request = factory.get("/webhooks/debug/withings/subscriptions/?user_id=test-user")
+        force_authenticate(request, user=MagicMock(is_staff=True))
 
         mock_user = MagicMock()
 
@@ -523,6 +526,7 @@ class TestDebugWithingsSubscriptions:
     def test_returns_subscription_list(self, factory):
         """Test endpoint returns subscription list from Withings API."""
         request = factory.get("/webhooks/debug/withings/subscriptions/?user_id=test-user")
+        force_authenticate(request, user=MagicMock(is_staff=True))
 
         mock_user = MagicMock()
         mock_social_auth = MagicMock()
@@ -566,6 +570,7 @@ class TestDebugWithingsSubscriptions:
     def test_withings_api_error(self, factory):
         """Test endpoint handles Withings API error."""
         request = factory.get("/webhooks/debug/withings/subscriptions/?user_id=test-user")
+        force_authenticate(request, user=MagicMock(is_staff=True))
 
         mock_user = MagicMock()
         mock_social_auth = MagicMock()
@@ -600,6 +605,7 @@ class TestDebugWithingsSubscriptions:
         import requests as real_requests
 
         request = factory.get("/webhooks/debug/withings/subscriptions/?user_id=test-user")
+        force_authenticate(request, user=MagicMock(is_staff=True))
 
         mock_user = MagicMock()
         mock_social_auth = MagicMock()
