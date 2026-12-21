@@ -27,7 +27,7 @@ Override deeplink URLs per request in the body of the authenticated start call (
 
 ```
 POST /api/base/link/{provider}/start/
-{"success_url": "myapp://success", "error_url": "myapp://error"}
+{"success_url": "iatros://ohe/oauth/callback/success/withings/", "error_url": "iatros://ohe/oauth/callback/error/withings/"}
 ```
 
 This is useful when:
@@ -45,12 +45,14 @@ The browser carries no bearer token, so the app first asks for a signed link wit
 POST https://your-server.com/api/base/link/withings/start/
 Authorization: Bearer <access token>
 
-{"success_url": "myapp://oauth/success", "error_url": "myapp://oauth/error"}
+{"success_url": "iatros://ohe/oauth/callback/success/withings/", "error_url": "iatros://ohe/oauth/callback/error/withings/"}
 ```
 
 Body (all optional):
 - `success_url`: Custom success deeplink
 - `error_url`: Custom error deeplink
+
+Both must be app deeplinks starting with `iatros://ohe/`; anything else answers 400.
 
 The response holds the path to open, valid once and for 10 minutes:
 
@@ -59,7 +61,7 @@ The response holds the path to open, valid once and for 10 minutes:
 ```
 
 The app then opens `https://your-server.com` + `path` in the browser or webview. The user is the one the token
-names; a plain `?ehr_user_id=` is refused with 401.
+names; a call without a link token is refused with 401.
 
 ### 2. User Completes OAuth
 
@@ -310,7 +312,10 @@ This ensures backward compatibility with existing integrations.
 const response = await fetch('https://api.example.com/api/base/link/withings/start/', {
   method: 'POST',
   headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
-  body: JSON.stringify({ success_url: 'myapp://oauth/success', error_url: 'myapp://oauth/error' }),
+  body: JSON.stringify({
+    success_url: 'iatros://ohe/oauth/callback/success/withings/',
+    error_url: 'iatros://ohe/oauth/callback/error/withings/',
+  }),
 });
 const { path } = await response.json();
 const oauthUrl = `https://api.example.com${path}`;

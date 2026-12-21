@@ -3,12 +3,18 @@ The patient routes serve only the authenticated user, and linking starts from a 
 """
 
 from django.core import signing
-from django.test import Client, TestCase
+from django.test import Client, SimpleTestCase, TestCase
 from freezegun import freeze_time
-from rest_framework.test import APIClient
+from rest_framework.response import Response
+from rest_framework.test import APIClient, APIRequestFactory
+from rest_framework.views import APIView
 from social_django.models import UserSocialAuth
 
 from base.models import EHRUser, Provider, ProviderLink
+
+MODEL_BACKEND = "django.contrib.auth.backends.ModelBackend"
+SUCCESS_URL = "iatros://ohe/oauth/callback/success/withings/"
+ERROR_URL = "iatros://ohe/oauth/callback/error/withings/"
 
 
 class TestPatientScope(TestCase):
@@ -68,6 +74,30 @@ class TestPatientScope(TestCase):
         self.assertEqual(response.status_code, 403)
         self.assertTrue(ProviderLink.objects.filter(user=self.other).exists())
 
+    def test_patient_cannot_trigger_a_sync_for_another_patient(self):
+        response = self.client_a.post(
+            "/api/base/sync/trigger_device_sync/", {"provider": "withings", "ehr_user_id": "patient-b"}, format="json"
+        )
+
+        self.assertEqual(response.status_code, 403)
+
+    def test_patient_routes_need_a_token_not_a_browser_session(self):
+        browser = APIClient()
+        browser.force_login(self.patient, backend=MODEL_BACKEND)
+
+        response = browser.get("/api/base/sync/providers/")
+
+        self.assertEqual(response.status_code, 401)
+
+    def test_signed_in_browser_starts_linking_only_with_a_link_token(self):
+        browser = Client()
+        browser.force_login(self.patient, backend=MODEL_BACKEND)
+
+        response = browser.get("/api/base/link/withings/")
+
+        self.assertEqual(response.status_code, 401)
+        self.assertNotIn("linking_ehr_user_id", browser.session)
+
     def test_anonymous_caller_cannot_start_linking_for_a_patient(self):
         browser = Client()
 
@@ -106,7 +136,7 @@ class TestProviderLinkToken(TestCase):
         return response.data["path"]
 
     def test_link_starts_oauth_for_the_patient_who_asked(self):
-        path = self._start(success_url="avi://oauth/success", error_url="avi://oauth/error")
+        path = self._start(success_url=SUCCESS_URL, error_url=ERROR_URL)
 
         response = self.browser.get(path)
 
@@ -114,8 +144,8 @@ class TestProviderLinkToken(TestCase):
         self.assertEqual(response.url, "/social/login/withings/")
         session = self.browser.session
         self.assertEqual(session["linking_ehr_user_id"], "patient-a")
-        self.assertEqual(session["linking_success_url"], "avi://oauth/success")
-        self.assertEqual(session["linking_error_url"], "avi://oauth/error")
+        self.assertEqual(session["linking_success_url"], SUCCESS_URL)
+        self.assertEqual(session["linking_error_url"], ERROR_URL)
 
     def test_link_works_once(self):
         path = self._start()
@@ -153,3 +183,24 @@ class TestProviderLinkToken(TestCase):
         response = self.client_a.post("/api/base/link/withings/start/", {"ehr_user_id": "patient-b"}, format="json")
 
         self.assertEqual(response.status_code, 403)
+
+    def test_link_takes_only_app_deeplinks(self):
+        for field in ("success_url", "error_url"):
+            for value in ("https://example.com/done", "avi://oauth/success", {"url": SUCCESS_URL}, [SUCCESS_URL]):
+                with self.subTest(field=field, value=value):
+                    response = self.client_a.post("/api/base/link/withings/start/", {field: value}, format="json")
+
+                    self.assertEqual(response.status_code, 400)
+
+
+class TestDefaultPermission(SimpleTestCase):
+    """A DRF view that declares no permission is for authenticated callers only."""
+
+    def test_view_without_permission_classes_refuses_anonymous_callers(self):
+        class Undeclared(APIView):
+            def get(self, request):
+                return Response({})
+
+        response = Undeclared.as_view()(APIRequestFactory().get("/"))
+
+        self.assertEqual(response.status_code, 401)

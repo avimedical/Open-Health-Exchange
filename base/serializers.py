@@ -2,18 +2,17 @@ from rest_framework import serializers
 
 from base.models import Provider, ProviderLink
 
+SUPPORTED_PROVIDERS = ["withings", "fitbit"]
+
 
 # Unified validation methods and field definitions
 class BaseHealthDataSerializer(serializers.Serializer):
     """Base serializer with common validation methods and field definitions"""
 
-    # Common field definitions
-    PROVIDER_CHOICES = ["withings", "fitbit"]
-
     @staticmethod
     def get_provider_field():
         """Get standardized provider choice field"""
-        return serializers.ChoiceField(choices=BaseHealthDataSerializer.PROVIDER_CHOICES)
+        return serializers.ChoiceField(choices=SUPPORTED_PROVIDERS)
 
     @staticmethod
     def get_ehr_user_id_field():

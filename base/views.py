@@ -4,6 +4,7 @@ from html import escape
 from urllib.parse import urlencode
 
 from django.conf import settings
+from django.contrib.auth import logout
 from django.core import signing
 from django.core.cache import cache
 from django.http import HttpResponse, JsonResponse
@@ -20,6 +21,7 @@ from rest_framework.throttling import AnonRateThrottle, UserRateThrottle
 
 from base.models import EHRUser, Provider, ProviderLink
 from base.serializers import (
+    SUPPORTED_PROVIDERS,
     DeviceSyncRequestSerializer,
     DeviceSyncResultSerializer,
     HealthDataCapabilitiesSerializer,
@@ -29,17 +31,21 @@ from base.serializers import (
 
 logger = logging.getLogger(__name__)
 
-SUPPORTED_LINK_PROVIDERS = ["withings", "fitbit"]
 LINK_TOKEN_SALT = "base.provider-link"
 LINK_TOKEN_MAX_AGE = 600  # seconds
+APP_DEEPLINK_PREFIX = "iatros://ohe/"
 
 
-def _caller_ehr_user_id(request, claimed: str | None) -> str:
+def _caller(request, claimed: str | None) -> EHRUser:
     """The patient is the authenticated user: an ehr_user_id sent with the request must be their own."""
-    own: str = request.user.ehr_user_id
-    if claimed and claimed != own:
+    user: EHRUser = request.user
+    if claimed and claimed != user.ehr_user_id:
         raise PermissionDenied("ehr_user_id does not belong to the authenticated user")
-    return own
+    return user
+
+
+def _unsupported_provider(provider: str) -> dict:
+    return {"error": f"Unsupported provider: {provider}", "supported_providers": SUPPORTED_PROVIDERS}
 
 
 def _deeplink_redirect(url: str) -> HttpResponse:
@@ -79,7 +85,7 @@ class ProviderViewSet(viewsets.ReadOnlyModelViewSet):
     def capabilities(self, request):
         """Get health data capabilities and supported features"""
         capabilities_data = {
-            "supported_providers": ["withings", "fitbit"],
+            "supported_providers": SUPPORTED_PROVIDERS,
             "supported_data_types": ["heart_rate", "steps", "rr_intervals", "ecg", "blood_pressure", "weight"],
             "webhook_endpoints": {"withings": "/webhooks/withings/", "fitbit": "/webhooks/fitbit/"},
             "sync_frequencies": {
@@ -104,13 +110,9 @@ class HealthSyncViewSet(viewsets.ViewSet):
     @action(detail=False, methods=["get"])
     def status(self, request):
         """Get synchronization status for a user and provider"""
-        ehr_user_id = _caller_ehr_user_id(request, request.query_params.get("ehr_user_id"))
+        user = _caller(request, request.query_params.get("ehr_user_id"))
+        ehr_user_id = user.ehr_user_id
         provider = request.query_params.get("provider")
-
-        try:
-            user = EHRUser.objects.get(ehr_user_id=ehr_user_id)
-        except EHRUser.DoesNotExist:
-            return Response({"error": f"User {ehr_user_id} not found"}, status=status.HTTP_404_NOT_FOUND)
 
         def get_provider_sync_status(user_obj: EHRUser, prov: str) -> dict:
             """Extract sync status from ProviderLink.extra_data"""
@@ -173,10 +175,9 @@ class HealthSyncViewSet(viewsets.ViewSet):
             status_data = {"ehr_user_id": ehr_user_id, "provider": provider, **sync_status}
         else:
             # Get status for all providers
-            providers = ["withings", "fitbit"]
             all_statuses = {}
 
-            for prov in providers:
+            for prov in SUPPORTED_PROVIDERS:
                 all_statuses[prov] = get_provider_sync_status(user, prov)
 
             status_data = {"ehr_user_id": ehr_user_id, "providers": all_statuses}
@@ -186,12 +187,8 @@ class HealthSyncViewSet(viewsets.ViewSet):
     @action(detail=False, methods=["get"])
     def providers(self, request):
         """Get connected providers for a user"""
-        ehr_user_id = _caller_ehr_user_id(request, request.query_params.get("ehr_user_id"))
-
-        try:
-            user = EHRUser.objects.get(ehr_user_id=ehr_user_id)
-        except EHRUser.DoesNotExist:
-            return Response({"error": f"User {ehr_user_id} not found"}, status=status.HTTP_404_NOT_FOUND)
+        user = _caller(request, request.query_params.get("ehr_user_id"))
+        ehr_user_id = user.ehr_user_id
 
         # Get provider links
         provider_links = ProviderLink.objects.filter(user=user)
@@ -213,17 +210,10 @@ class HealthSyncViewSet(viewsets.ViewSet):
             ehr_user_id: Optional. Must be the authenticated user's own EHR ID.
             provider: Optional. Filter by provider (withings, fitbit).
         """
-        ehr_user_id = _caller_ehr_user_id(request, request.query_params.get("ehr_user_id"))
+        ehr_user_id = _caller(request, request.query_params.get("ehr_user_id")).ehr_user_id
         provider = request.query_params.get("provider")
 
         logger.info(f"[devices] Request received - ehr_user_id: {ehr_user_id}, provider: {provider}")
-
-        try:
-            user = EHRUser.objects.get(ehr_user_id=ehr_user_id)
-            logger.info(f"[devices] Found user: {user.username}")
-        except EHRUser.DoesNotExist:
-            logger.warning(f"[devices] User not found: {ehr_user_id}")
-            return Response({"error": f"User {ehr_user_id} not found"}, status=status.HTTP_404_NOT_FOUND)
 
         try:
             from publishers.fhir.device_publisher import DevicePublisher
@@ -241,7 +231,7 @@ class HealthSyncViewSet(viewsets.ViewSet):
             else:
                 # Get devices for all providers
                 devices = []
-                for prov in ["withings", "fitbit"]:
+                for prov in SUPPORTED_PROVIDERS:
                     try:
                         logger.info(f"[devices] Fetching devices for provider: {prov}")
                         prov_devices = device_publisher.find_devices_by_provider(prov, patient_reference)
@@ -326,13 +316,9 @@ class HealthSyncViewSet(viewsets.ViewSet):
         if not serializer.is_valid():
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
-        ehr_user_id = _caller_ehr_user_id(request, serializer.validated_data.get("ehr_user_id"))
+        user = _caller(request, serializer.validated_data.get("ehr_user_id"))
+        ehr_user_id = user.ehr_user_id
         provider = serializer.validated_data["provider"]
-
-        try:
-            user = EHRUser.objects.get(ehr_user_id=ehr_user_id)
-        except EHRUser.DoesNotExist:
-            return Response({"error": f"User {ehr_user_id} not found"}, status=status.HTTP_404_NOT_FOUND)
 
         # Check provider connection
         provider_link = ProviderLink.objects.filter(
@@ -395,19 +381,23 @@ def create_provider_link(request, provider):
     Return a single-use path that starts the provider OAuth flow for the authenticated user.
 
     The app opens the path in the browser, which carries no bearer token: the signed link token
-    names the user instead. Body (optional): success_url, error_url (mobile deeplinks).
+    names the user instead. Body (optional): success_url, error_url, app deeplinks under APP_DEEPLINK_PREFIX.
     """
-    if provider not in SUPPORTED_LINK_PROVIDERS:
-        return Response(
-            {"error": f"Unsupported provider: {provider}", "supported_providers": SUPPORTED_LINK_PROVIDERS},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
+    if provider not in SUPPORTED_PROVIDERS:
+        return Response(_unsupported_provider(provider), status=status.HTTP_400_BAD_REQUEST)
 
-    ehr_user_id = _caller_ehr_user_id(request, request.data.get("ehr_user_id"))
+    ehr_user_id = _caller(request, request.data.get("ehr_user_id")).ehr_user_id
     claims = {"u": ehr_user_id, "p": provider, "n": secrets.token_urlsafe(16)}
     for key, field in (("s", "success_url"), ("e", "error_url")):
-        if value := request.data.get(field):
-            claims[key] = value
+        value = request.data.get(field)
+        if value in (None, ""):
+            continue
+        if not isinstance(value, str) or not value.startswith(APP_DEEPLINK_PREFIX):
+            return Response(
+                {"error": f"{field} must be an app deeplink starting with {APP_DEEPLINK_PREFIX}"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        claims[key] = value
 
     link_token = signing.dumps(claims, salt=LINK_TOKEN_SALT)
     path = f"{reverse('initiate-provider-linking', args=[provider])}?{urlencode({'link_token': link_token})}"
@@ -422,53 +412,34 @@ class InitiateProviderLinkingView(View):
 
     def get(self, request, provider):
         """
-        Initiate provider linking for the user a link token or the request's authentication names.
-
-        Expected usage:
-        - From the app: the path create_provider_link returns, /api/base/link/{provider}/?link_token=...
-        - Via authenticated request: /api/base/link/{provider}/ (uses current user)
+        Initiate provider linking for the user the link token names: the path create_provider_link
+        returns, /api/base/link/{provider}/?link_token=...
         """
-        if provider not in SUPPORTED_LINK_PROVIDERS:
-            return JsonResponse(
-                {"error": f"Unsupported provider: {provider}", "supported_providers": SUPPORTED_LINK_PROVIDERS},
-                status=400,
-            )
+        if provider not in SUPPORTED_PROVIDERS:
+            return JsonResponse(_unsupported_provider(provider), status=400)
 
         link_token = request.GET.get("link_token")
-        if link_token:
-            try:
-                claims = signing.loads(link_token, salt=LINK_TOKEN_SALT, max_age=LINK_TOKEN_MAX_AGE)
-            except signing.BadSignature:
-                return JsonResponse({"error": "Invalid or expired link token"}, status=403)
-            if claims.get("p") != provider:
-                return JsonResponse({"error": "Link token was issued for another provider"}, status=403)
-            if not cache.add(f"provider-link-token:{claims['n']}", True, LINK_TOKEN_MAX_AGE):
-                return JsonResponse({"error": "Link token was already used"}, status=403)
-            ehr_user_id = claims["u"]
-            success_url = claims.get("s")
-            error_url = claims.get("e")
-        else:
-            ehr_user_id = self._authenticated_ehr_user_id(request)
-            if not ehr_user_id:
-                return JsonResponse(
-                    {
-                        "error": "Authentication required",
-                        "message": f"Start linking with POST /api/base/link/{provider}/start/",
-                    },
-                    status=401,
-                )
-            claimed = request.GET.get("ehr_user_id")
-            if claimed and claimed != ehr_user_id:
-                return JsonResponse({"error": "ehr_user_id does not belong to the authenticated user"}, status=403)
-            success_url = request.GET.get("success_url")
-            error_url = request.GET.get("error_url")
-
-        # Validate that the EHR user exists
+        if not link_token:
+            return JsonResponse(
+                {
+                    "error": "Authentication required",
+                    "message": f"Start linking with POST /api/base/link/{provider}/start/",
+                },
+                status=401,
+            )
         try:
-            from base.models import EHRUser
+            claims = signing.loads(link_token, salt=LINK_TOKEN_SALT, max_age=LINK_TOKEN_MAX_AGE)
+        except signing.BadSignature:
+            return JsonResponse({"error": "Invalid or expired link token"}, status=403)
+        if claims.get("p") != provider:
+            return JsonResponse({"error": "Link token was issued for another provider"}, status=403)
+        if not cache.add(f"provider-link-token:{claims['n']}", True, LINK_TOKEN_MAX_AGE):
+            return JsonResponse({"error": "Link token was already used"}, status=403)
+        ehr_user_id = claims["u"]
+        success_url = claims.get("s")
+        error_url = claims.get("e")
 
-            EHRUser.objects.get(ehr_user_id=ehr_user_id)
-        except EHRUser.DoesNotExist:
+        if not EHRUser.objects.filter(ehr_user_id=ehr_user_id).exists():
             return JsonResponse({"error": f"EHR user {ehr_user_id} not found"}, status=404)
 
         # If not provided by the link token or query params, check provider configuration
@@ -502,26 +473,6 @@ class InitiateProviderLinkingView(View):
         social_auth_url = reverse("social:begin", args=[provider])
         return redirect(social_auth_url)
 
-    @staticmethod
-    def _authenticated_ehr_user_id(request) -> str | None:
-        """The EHR user of the session (web) or of a bearer token (JWT-based requests)."""
-        if request.user.is_authenticated:
-            return getattr(request.user, "ehr_user_id", None)
-
-        auth_header = request.META.get("HTTP_AUTHORIZATION", "")
-        if auth_header.startswith("Bearer "):
-            try:
-                from mozilla_django_oidc.contrib.drf import get_oidc_backend
-
-                token = auth_header.split(" ")[1]
-                user = get_oidc_backend().get_or_create_user(token, None, None)
-                if user and hasattr(user, "ehr_user_id"):
-                    ehr_user_id: str = user.ehr_user_id
-                    return ehr_user_id
-            except Exception as e:
-                logger.warning(f"Could not extract user from bearer token: {e}")
-        return None
-
 
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
@@ -530,39 +481,30 @@ def provider_linking_status(request, provider):
     Check the status of provider linking for the authenticated user.
     Returns information about existing provider links.
     """
-    ehr_user_id = _caller_ehr_user_id(request, request.GET.get("ehr_user_id"))
+    user = _caller(request, request.GET.get("ehr_user_id"))
 
-    try:
-        from base.models import EHRUser, ProviderLink
+    provider_links = ProviderLink.objects.filter(user=user, provider__provider_type=provider)
 
-        target_user = EHRUser.objects.get(ehr_user_id=ehr_user_id)
+    links_data = [
+        {
+            "provider_name": link.provider.name,
+            "provider_type": link.provider.provider_type,
+            "external_user_id": link.external_user_id,
+            "active": link.provider.active,
+            "linked_at": link.linked_at.isoformat() if hasattr(link, "linked_at") and link.linked_at else None,
+        }
+        for link in provider_links
+    ]
 
-        # Check for existing provider links
-        provider_links = ProviderLink.objects.filter(user=target_user, provider__provider_type=provider)
-
-        links_data = [
-            {
-                "provider_name": link.provider.name,
-                "provider_type": link.provider.provider_type,
-                "external_user_id": link.external_user_id,
-                "active": link.provider.active,
-                "linked_at": link.linked_at.isoformat() if hasattr(link, "linked_at") and link.linked_at else None,
-            }
-            for link in provider_links
-        ]
-
-        return Response(
-            {
-                "ehr_user_id": ehr_user_id,
-                "provider": provider,
-                "linked": len(links_data) > 0,
-                "links": links_data,
-                "total_links": len(links_data),
-            }
-        )
-
-    except EHRUser.DoesNotExist:
-        return Response({"error": f"EHR user {ehr_user_id} not found"}, status=404)
+    return Response(
+        {
+            "ehr_user_id": user.ehr_user_id,
+            "provider": provider,
+            "linked": len(links_data) > 0,
+            "links": links_data,
+            "total_links": len(links_data),
+        }
+    )
 
 
 class ProviderLinkSuccessView(View):
@@ -580,12 +522,8 @@ class ProviderLinkSuccessView(View):
         ehr_user_id = request.session.get("linking_ehr_user_id")
         success_url = request.session.get("linking_success_url")
 
-        # Clear the linking session data since we're done
-        request.session.pop("linking_provider", None)
-        request.session.pop("linking_ehr_user_id", None)
-        request.session.pop("linking_timestamp", None)
-        request.session.pop("linking_success_url", None)
-        request.session.pop("linking_error_url", None)
+        # Linking is done: end the browser session.
+        logout(request)
 
         # If deeplink URL is configured, redirect to mobile app
         if success_url:
@@ -614,101 +552,6 @@ class ProviderLinkSuccessView(View):
         return render(request, "base/provider_link_success.html", {"provider": provider})
 
 
-@api_view(["POST"])
-@permission_classes([IsAuthenticated])
-def trigger_device_sync(request, provider):
-    """
-    Manually trigger device synchronization for a provider.
-    This will be used to test the device sync flow.
-    """
-    ehr_user_id = _caller_ehr_user_id(request, request.data.get("ehr_user_id") or request.GET.get("ehr_user_id"))
-
-    try:
-        from base.models import EHRUser, ProviderLink
-
-        target_user = EHRUser.objects.get(ehr_user_id=ehr_user_id)
-
-        # Find active provider link
-        provider_link = ProviderLink.objects.filter(
-            user=target_user, provider__provider_type=provider, provider__active=True
-        ).first()
-
-        if not provider_link:
-            return Response({"error": f"No active {provider} provider link found for user {ehr_user_id}"}, status=404)
-
-        # Queue device and health sync tasks in parallel
-        try:
-            # Get provider configuration
-            from ingestors.constants import PROVIDER_CONFIGS, Provider
-
-            try:
-                provider_enum = Provider(provider)
-                provider_config = PROVIDER_CONFIGS.get(provider_enum)
-                if not provider_config:
-                    return Response({"error": f"No configuration found for provider {provider}"}, status=400)
-            except ValueError:
-                return Response({"error": f"Unsupported provider: {provider}"}, status=400)
-
-            # Get access token from provider link
-            access_token = None
-            if provider_link.extra_data and "access_token" in provider_link.extra_data:
-                access_token = provider_link.extra_data["access_token"]
-
-            if not access_token:
-                return Response({"error": f"No access token found for {provider} provider link"}, status=400)
-
-            # Get configured data types from database provider settings
-            from base.models import Provider as ProviderModel
-
-            try:
-                provider_db = ProviderModel.objects.get(provider_type=provider, active=True)
-                effective_data_types = provider_db.get_effective_data_types()
-                webhook_enabled = provider_db.is_webhook_enabled()
-            except ProviderModel.DoesNotExist:
-                # Fallback to config defaults if provider not in database
-                effective_data_types = provider_config.default_health_data_types
-                webhook_enabled = provider_config.supports_webhooks
-                logger.warning(f"Provider {provider} not found in database, using config defaults")
-
-            from ingestors.health_data_tasks import sync_user_health_data_initial
-            from ingestors.tasks import ensure_webhook_subscriptions, sync_user_devices
-
-            # Queue device sync (high priority)
-            sync_user_devices(target_user.ehr_user_id, provider)
-
-            # Queue health data sync (low priority for initial sync)
-            if effective_data_types:  # Only sync if data types are configured
-                sync_user_health_data_initial(
-                    target_user.ehr_user_id,
-                    provider,
-                    lookback_days=30,  # Initial sync covers last 30 days
-                    data_types=effective_data_types,
-                )
-
-            # Queue webhook subscription creation (medium priority, async)
-            if webhook_enabled and effective_data_types:
-                ensure_webhook_subscriptions(target_user.ehr_user_id, provider, data_types=effective_data_types)
-                logger.info(f"Queued webhook subscription creation for user {target_user.ehr_user_id}")
-            else:
-                logger.info(f"Webhooks disabled or no data types configured for {provider}")
-
-        except Exception as e:
-            logger.error(f"Error queuing device sync task: {e}")
-            return Response({"error": f"Failed to queue device sync: {str(e)}"}, status=500)
-
-        return Response(
-            {
-                "message": f"Device sync initiated for {provider}",
-                "ehr_user_id": ehr_user_id,
-                "provider": provider,
-                "provider_link_id": provider_link.id,
-            }
-        )
-
-    except EHRUser.DoesNotExist:
-        return Response({"error": f"EHR user {ehr_user_id} not found"}, status=404)
-
-
 @api_view(["POST", "DELETE"])
 @permission_classes([IsAuthenticated])
 def unlink_provider(request, provider):
@@ -722,20 +565,11 @@ def unlink_provider(request, provider):
 
     Accepts POST or DELETE methods for compatibility.
     """
-    ehr_user_id = _caller_ehr_user_id(
-        request, request.data.get("ehr_user_id") or request.query_params.get("ehr_user_id")
-    )
+    user = _caller(request, request.data.get("ehr_user_id") or request.query_params.get("ehr_user_id"))
+    ehr_user_id = user.ehr_user_id
 
-    if provider not in SUPPORTED_LINK_PROVIDERS:
-        return Response(
-            {"error": f"Unsupported provider: {provider}", "supported_providers": SUPPORTED_LINK_PROVIDERS},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-
-    try:
-        user = EHRUser.objects.get(ehr_user_id=ehr_user_id)
-    except EHRUser.DoesNotExist:
-        return Response({"error": f"EHR user {ehr_user_id} not found"}, status=status.HTTP_404_NOT_FOUND)
+    if provider not in SUPPORTED_PROVIDERS:
+        return Response(_unsupported_provider(provider), status=status.HTTP_400_BAD_REQUEST)
 
     # Find and delete the UserSocialAuth record
     # The signal handler will automatically delete the ProviderLink

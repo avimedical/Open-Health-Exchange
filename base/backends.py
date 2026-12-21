@@ -96,19 +96,6 @@ class WithingsOAuth2(BaseOAuth2):
 
         return None
 
-    def get_session_state(self):
-        return self.strategy.session_get("withings_state")
-
-    def validate_state(self):
-        state = self.get_session_state()
-        if not state:
-            # Known limitation: mobile browsers (especially iOS Safari) may lose the session
-            # between OAuth redirect and callback due to aggressive cookie policies.
-            # This is a low-frequency issue (~2 users) and not worth a complex fix.
-            logger.warning("Session value 'state' missing — likely mobile browser session loss during OAuth redirect")
-            raise AuthStateMissing(self, "state")
-        return state
-
     def auth_complete(self, *args, **kwargs):
         """Completes login process, returns user instance."""
         try:
