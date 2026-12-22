@@ -3,13 +3,18 @@ Tests for base views including ProviderViewSet, HealthSyncViewSet, and provider 
 """
 
 import json
+import secrets
 from unittest.mock import MagicMock, patch
 
 import pytest
+from django.contrib.sessions.backends.signed_cookies import SessionStore
+from django.core import signing
 from django.test import RequestFactory
-from rest_framework.test import APIRequestFactory
+from rest_framework.exceptions import PermissionDenied
+from rest_framework.test import APIRequestFactory, force_authenticate
 
 from base.views import (
+    LINK_TOKEN_SALT,
     HealthSyncViewSet,
     InitiateProviderLinkingView,
     ProviderLinkErrorView,
@@ -17,9 +22,27 @@ from base.views import (
     ProviderViewSet,
     _deeplink_redirect,
     provider_linking_status,
-    trigger_device_sync,
     unlink_provider,
 )
+
+
+def _caller(ehr_user_id="test-user"):
+    """An authenticated EHR user."""
+    return MagicMock(is_authenticated=True, ehr_user_id=ehr_user_id)
+
+
+def _session(**data):
+    """A session the views can end, as Django's middleware gives them."""
+    session = SessionStore()
+    session.update(data)
+    return session
+
+
+def _link_token(ehr_user_id="test-user", provider="withings", **claims):
+    """A link token as create_provider_link issues it."""
+    return signing.dumps(
+        {"u": ehr_user_id, "p": provider, "n": secrets.token_urlsafe(8), **claims}, salt=LINK_TOKEN_SALT
+    )
 
 
 class TestDeeplinkRedirect:
@@ -86,45 +109,25 @@ class TestHealthSyncViewSet:
         """Create API request factory."""
         return APIRequestFactory()
 
-    def _wrap_request(self, request):
-        """Wrap Django request to add DRF-style attributes."""
-        # Add query_params attribute for DRF compatibility
-
+    def _wrap_request(self, request, ehr_user_id="test-user"):
+        """Wrap Django request to add DRF-style attributes and the authenticated caller."""
+        request.user = _caller(ehr_user_id)
         if hasattr(request, "GET"):
             request.query_params = request.GET
         if not hasattr(request, "data"):
             request.data = {}
         return request
 
-    def test_status_missing_ehr_user_id(self, factory):
-        """Test status endpoint returns error when ehr_user_id is missing."""
-        request = self._wrap_request(factory.get("/api/base/sync/status/"))
+    def test_status_refuses_another_patients_id(self, factory):
+        """Test status endpoint refuses an ehr_user_id that is not the caller's."""
+        request = self._wrap_request(factory.get("/api/base/sync/status/?ehr_user_id=another-user"))
         viewset = HealthSyncViewSet()
         viewset.action = "status"
         viewset.request = request
         viewset.format_kwarg = None
 
-        response = viewset.status(request)
-
-        assert response.status_code == 400
-        assert "ehr_user_id parameter is required" in response.data["error"]
-
-    def test_status_user_not_found(self, factory):
-        """Test status endpoint returns 404 for non-existent user."""
-        request = self._wrap_request(factory.get("/api/base/sync/status/?ehr_user_id=nonexistent"))
-        viewset = HealthSyncViewSet()
-        viewset.action = "status"
-        viewset.request = request
-        viewset.format_kwarg = None
-
-        with patch("base.views.EHRUser") as mock_ehr_user:
-            mock_ehr_user.DoesNotExist = Exception
-            mock_ehr_user.objects.get.side_effect = mock_ehr_user.DoesNotExist
-
-            response = viewset.status(request)
-
-        assert response.status_code == 404
-        assert "not found" in response.data["error"]
+        with pytest.raises(PermissionDenied):
+            viewset.status(request)
 
     def test_status_returns_provider_status(self, factory):
         """Test status endpoint returns sync status for user."""
@@ -134,9 +137,6 @@ class TestHealthSyncViewSet:
         viewset.request = request
         viewset.format_kwarg = None
 
-        mock_user = MagicMock()
-        mock_user.ehr_user_id = "test-user"
-
         mock_provider_link = MagicMock()
         mock_provider_link.extra_data = {
             "last_health_data_sync": "2024-01-15T10:00:00Z",
@@ -145,14 +145,10 @@ class TestHealthSyncViewSet:
             "last_health_sync_errors": 0,
         }
 
-        with patch("base.views.EHRUser") as mock_ehr_user:
-            mock_ehr_user.DoesNotExist = Exception
-            mock_ehr_user.objects.get.return_value = mock_user
+        with patch("base.views.ProviderLink") as mock_link_model:
+            mock_link_model.objects.filter.return_value.first.return_value = mock_provider_link
 
-            with patch("base.views.ProviderLink") as mock_link_model:
-                mock_link_model.objects.filter.return_value.first.return_value = mock_provider_link
-
-                response = viewset.status(request)
+            response = viewset.status(request)
 
         assert response.status_code == 200
         assert response.data["ehr_user_id"] == "test-user"
@@ -167,34 +163,26 @@ class TestHealthSyncViewSet:
         viewset.request = request
         viewset.format_kwarg = None
 
-        mock_user = MagicMock()
+        with patch("base.views.ProviderLink") as mock_link_model:
+            mock_link_model.objects.filter.return_value.first.return_value = None
 
-        with patch("base.views.EHRUser") as mock_ehr_user:
-            mock_ehr_user.DoesNotExist = Exception
-            mock_ehr_user.objects.get.return_value = mock_user
-
-            with patch("base.views.ProviderLink") as mock_link_model:
-                mock_link_model.objects.filter.return_value.first.return_value = None
-
-                response = viewset.status(request)
+            response = viewset.status(request)
 
         assert response.status_code == 200
         assert "providers" in response.data
         assert "withings" in response.data["providers"]
         assert "fitbit" in response.data["providers"]
 
-    def test_providers_missing_ehr_user_id(self, factory):
-        """Test providers endpoint returns error when ehr_user_id is missing."""
-        request = self._wrap_request(factory.get("/api/base/sync/providers/"))
+    def test_providers_refuses_another_patients_id(self, factory):
+        """Test providers endpoint refuses an ehr_user_id that is not the caller's."""
+        request = self._wrap_request(factory.get("/api/base/sync/providers/?ehr_user_id=another-user"))
         viewset = HealthSyncViewSet()
         viewset.action = "providers"
         viewset.request = request
         viewset.format_kwarg = None
 
-        response = viewset.providers(request)
-
-        assert response.status_code == 400
-        assert "ehr_user_id parameter is required" in response.data["error"]
+        with pytest.raises(PermissionDenied):
+            viewset.providers(request)
 
     def test_providers_returns_connected_providers(self, factory):
         """Test providers endpoint returns connected provider links."""
@@ -204,53 +192,29 @@ class TestHealthSyncViewSet:
         viewset.request = request
         viewset.format_kwarg = None
 
-        mock_user = MagicMock()
+        with patch("base.views.ProviderLink") as mock_link_model:
+            mock_link_model.objects.filter.return_value = []
 
-        with patch("base.views.EHRUser") as mock_ehr_user:
-            mock_ehr_user.DoesNotExist = Exception
-            mock_ehr_user.objects.get.return_value = mock_user
+            with patch("base.views.ProviderLinkSerializer") as mock_serializer:
+                mock_serializer.return_value.data = []
 
-            with patch("base.views.ProviderLink") as mock_link_model:
-                mock_link_model.objects.filter.return_value = []
-
-                with patch("base.views.ProviderLinkSerializer") as mock_serializer:
-                    mock_serializer.return_value.data = []
-
-                    response = viewset.providers(request)
+                response = viewset.providers(request)
 
         assert response.status_code == 200
         assert response.data["ehr_user_id"] == "test-user"
         assert "connected_providers" in response.data
         assert response.data["total_providers"] == 0
 
-    def test_devices_missing_ehr_user_id(self, factory):
-        """Test devices endpoint returns error when ehr_user_id is missing."""
-        request = self._wrap_request(factory.get("/api/base/sync/devices/"))
+    def test_devices_refuses_another_patients_id(self, factory):
+        """Test devices endpoint refuses an ehr_user_id that is not the caller's."""
+        request = self._wrap_request(factory.get("/api/base/sync/devices/?ehr_user_id=another-user"))
         viewset = HealthSyncViewSet()
         viewset.action = "devices"
         viewset.request = request
         viewset.format_kwarg = None
 
-        response = viewset.devices(request)
-
-        assert response.status_code == 400
-        assert "ehr_user_id parameter is required" in response.data["error"]
-
-    def test_devices_user_not_found(self, factory):
-        """Test devices endpoint returns 404 for non-existent user."""
-        request = self._wrap_request(factory.get("/api/base/sync/devices/?ehr_user_id=nonexistent"))
-        viewset = HealthSyncViewSet()
-        viewset.action = "devices"
-        viewset.request = request
-        viewset.format_kwarg = None
-
-        with patch("base.views.EHRUser") as mock_ehr_user:
-            mock_ehr_user.DoesNotExist = Exception
-            mock_ehr_user.objects.get.side_effect = mock_ehr_user.DoesNotExist
-
-            response = viewset.devices(request)
-
-        assert response.status_code == 404
+        with pytest.raises(PermissionDenied):
+            viewset.devices(request)
 
     def test_devices_returns_device_list(self, factory):
         """Test devices endpoint returns device list from FHIR."""
@@ -259,9 +223,6 @@ class TestHealthSyncViewSet:
         viewset.action = "devices"
         viewset.request = request
         viewset.format_kwarg = None
-
-        mock_user = MagicMock()
-        mock_user.username = "testuser"
 
         mock_device = {
             "id": "device-123",
@@ -273,16 +234,12 @@ class TestHealthSyncViewSet:
             "meta": {"lastUpdated": "2024-01-15T10:00:00Z"},
         }
 
-        with patch("base.views.EHRUser") as mock_ehr_user:
-            mock_ehr_user.DoesNotExist = Exception
-            mock_ehr_user.objects.get.return_value = mock_user
+        with patch("publishers.fhir.device_publisher.DevicePublisher") as mock_publisher_class:
+            mock_publisher = MagicMock()
+            mock_publisher.find_devices_by_provider.return_value = [mock_device]
+            mock_publisher_class.return_value = mock_publisher
 
-            with patch("publishers.fhir.device_publisher.DevicePublisher") as mock_publisher_class:
-                mock_publisher = MagicMock()
-                mock_publisher.find_devices_by_provider.return_value = [mock_device]
-                mock_publisher_class.return_value = mock_publisher
-
-                response = viewset.devices(request)
+            response = viewset.devices(request)
 
         assert response.status_code == 200
         assert response.data["ehr_user_id"] == "test-user"
@@ -296,8 +253,6 @@ class TestHealthSyncViewSet:
         viewset.action = "devices"
         viewset.request = request
         viewset.format_kwarg = None
-
-        mock_user = MagicMock()
 
         # Two devices with same provider_device_id but different timestamps
         mock_device_old = {
@@ -319,16 +274,12 @@ class TestHealthSyncViewSet:
             "meta": {"lastUpdated": "2024-01-15T10:00:00Z"},
         }
 
-        with patch("base.views.EHRUser") as mock_ehr_user:
-            mock_ehr_user.DoesNotExist = Exception
-            mock_ehr_user.objects.get.return_value = mock_user
+        with patch("publishers.fhir.device_publisher.DevicePublisher") as mock_publisher_class:
+            mock_publisher = MagicMock()
+            mock_publisher.find_devices_by_provider.return_value = [mock_device_old, mock_device_new]
+            mock_publisher_class.return_value = mock_publisher
 
-            with patch("publishers.fhir.device_publisher.DevicePublisher") as mock_publisher_class:
-                mock_publisher = MagicMock()
-                mock_publisher.find_devices_by_provider.return_value = [mock_device_old, mock_device_new]
-                mock_publisher_class.return_value = mock_publisher
-
-                response = viewset.devices(request)
+            response = viewset.devices(request)
 
         assert response.status_code == 200
         # Should have only 1 device after deduplication (the newer one)
@@ -363,8 +314,8 @@ class TestInitiateProviderLinkingView:
         """Create request factory."""
         return RequestFactory()
 
-    def test_linking_without_ehr_user_id(self, factory):
-        """Test initiating linking without EHR user ID returns error."""
+    def test_linking_without_authentication(self, factory):
+        """Test initiating linking with neither a link token nor an ehr_user_id is refused."""
         request = factory.get("/api/base/link/withings/")
         request.user = MagicMock(is_authenticated=False)
         request.session = {}
@@ -373,9 +324,10 @@ class TestInitiateProviderLinkingView:
         view = InitiateProviderLinkingView()
         response = view.get(request, "withings")
 
-        assert response.status_code == 400
+        assert response.status_code == 401
         data = json.loads(response.content)
-        assert "No EHR user ID provided" in data["error"]
+        assert "Authentication required" in data["error"]
+        assert "linking_ehr_user_id" not in request.session
 
     def test_linking_unsupported_provider(self, factory):
         """Test initiating linking with unsupported provider returns error."""
@@ -393,15 +345,13 @@ class TestInitiateProviderLinkingView:
 
     def test_linking_user_not_found(self, factory):
         """Test initiating linking with non-existent user returns error."""
-        request = factory.get("/api/base/link/withings/?ehr_user_id=nonexistent")
+        request = factory.get("/api/base/link/withings/", {"link_token": _link_token("nonexistent")})
         request.user = MagicMock(is_authenticated=False)
         request.session = {}
         request.META = {}
 
-        # EHRUser is imported inside the view's get method from base.models
-        with patch("base.models.EHRUser") as mock_ehr_user:
-            mock_ehr_user.DoesNotExist = Exception
-            mock_ehr_user.objects.get.side_effect = mock_ehr_user.DoesNotExist
+        with patch("base.views.EHRUser") as mock_ehr_user:
+            mock_ehr_user.objects.filter.return_value.exists.return_value = False
 
             view = InitiateProviderLinkingView()
             response = view.get(request, "withings")
@@ -412,7 +362,7 @@ class TestInitiateProviderLinkingView:
 
     def test_linking_success_redirects_to_oauth(self, factory):
         """Test successful linking initiation redirects to OAuth flow."""
-        request = factory.get("/api/base/link/withings/?ehr_user_id=test-user")
+        request = factory.get("/api/base/link/withings/", {"link_token": _link_token()})
         request.user = MagicMock(is_authenticated=False)
         # Use a dict with a save method for session
         session_data = {}
@@ -424,12 +374,8 @@ class TestInitiateProviderLinkingView:
         request.session = MockSession(session_data)
         request.META = {}
 
-        mock_user = MagicMock()
-
-        # EHRUser is imported inside the view
-        with patch("base.models.EHRUser") as mock_ehr_user:
-            mock_ehr_user.DoesNotExist = Exception
-            mock_ehr_user.objects.get.return_value = mock_user
+        with patch("base.views.EHRUser") as mock_ehr_user:
+            mock_ehr_user.objects.filter.return_value.exists.return_value = True
 
             with patch("base.views.Provider") as mock_provider:
                 mock_provider.DoesNotExist = Exception
@@ -446,9 +392,10 @@ class TestInitiateProviderLinkingView:
         assert request.session.get("linking_provider") == "withings"
 
     def test_linking_with_custom_deeplink_urls(self, factory):
-        """Test linking stores custom deeplink URLs in session."""
+        """Test linking stores the link token's deeplink URLs in session."""
         request = factory.get(
-            "/api/base/link/withings/?ehr_user_id=test-user&success_url=myapp://success&error_url=myapp://error"
+            "/api/base/link/withings/",
+            {"link_token": _link_token(s="iatros://ohe/success", e="iatros://ohe/error")},
         )
         request.user = MagicMock(is_authenticated=False)
         # Use a dict with a save method for session
@@ -461,12 +408,8 @@ class TestInitiateProviderLinkingView:
         request.session = MockSession(session_data)
         request.META = {}
 
-        mock_user = MagicMock()
-
-        # EHRUser is imported inside the view
-        with patch("base.models.EHRUser") as mock_ehr_user:
-            mock_ehr_user.DoesNotExist = Exception
-            mock_ehr_user.objects.get.return_value = mock_user
+        with patch("base.views.EHRUser") as mock_ehr_user:
+            mock_ehr_user.objects.filter.return_value.exists.return_value = True
 
             with patch("base.views.Provider") as mock_provider:
                 mock_provider.DoesNotExist = Exception
@@ -479,12 +422,12 @@ class TestInitiateProviderLinkingView:
                     response = view.get(request, "withings")
 
         assert response.status_code == 302
-        assert request.session.get("linking_success_url") == "myapp://success"
-        assert request.session.get("linking_error_url") == "myapp://error"
+        assert request.session.get("linking_success_url") == "iatros://ohe/success"
+        assert request.session.get("linking_error_url") == "iatros://ohe/error"
 
     def test_linking_uses_provider_model_deeplinks(self, factory):
-        """Test linking uses deeplink URLs from Provider model when not in query params."""
-        request = factory.get("/api/base/link/withings/?ehr_user_id=test-user")
+        """Test linking uses deeplink URLs from Provider model when the link token has none."""
+        request = factory.get("/api/base/link/withings/", {"link_token": _link_token()})
         request.user = MagicMock(is_authenticated=False)
 
         class MockSession(dict):
@@ -494,14 +437,12 @@ class TestInitiateProviderLinkingView:
         request.session = MockSession({})
         request.META = {}
 
-        mock_user = MagicMock()
         mock_provider_obj = MagicMock()
         mock_provider_obj.success_deeplink_url = "myapp://db-success"
         mock_provider_obj.error_deeplink_url = "myapp://db-error"
 
-        with patch("base.models.EHRUser") as mock_ehr_user:
-            mock_ehr_user.DoesNotExist = Exception
-            mock_ehr_user.objects.get.return_value = mock_user
+        with patch("base.views.EHRUser") as mock_ehr_user:
+            mock_ehr_user.objects.filter.return_value.exists.return_value = True
 
             with patch("base.views.Provider") as mock_provider:
                 mock_provider.DoesNotExist = Exception
@@ -517,43 +458,6 @@ class TestInitiateProviderLinkingView:
         assert request.session.get("linking_success_url") == "myapp://db-success"
         assert request.session.get("linking_error_url") == "myapp://db-error"
 
-    def test_linking_query_params_override_provider_model(self, factory):
-        """Test query param deeplinks override Provider model deeplinks."""
-        request = factory.get("/api/base/link/withings/?ehr_user_id=test-user&success_url=myapp://query-success")
-        request.user = MagicMock(is_authenticated=False)
-
-        class MockSession(dict):
-            def save(self):
-                pass
-
-        request.session = MockSession({})
-        request.META = {}
-
-        mock_user = MagicMock()
-        mock_provider_obj = MagicMock()
-        mock_provider_obj.success_deeplink_url = "myapp://db-success"
-        mock_provider_obj.error_deeplink_url = "myapp://db-error"
-
-        with patch("base.models.EHRUser") as mock_ehr_user:
-            mock_ehr_user.DoesNotExist = Exception
-            mock_ehr_user.objects.get.return_value = mock_user
-
-            with patch("base.views.Provider") as mock_provider:
-                mock_provider.DoesNotExist = Exception
-                mock_provider.objects.get.return_value = mock_provider_obj
-
-                with patch("base.views.reverse") as mock_reverse:
-                    mock_reverse.return_value = "/social/login/withings/"
-
-                    view = InitiateProviderLinkingView()
-                    response = view.get(request, "withings")
-
-        assert response.status_code == 302
-        # Query param overrides Provider model
-        assert request.session.get("linking_success_url") == "myapp://query-success"
-        # Provider model is used as fallback when query param not provided
-        assert request.session.get("linking_error_url") == "myapp://db-error"
-
 
 class TestProviderLinkingStatus:
     """Tests for provider_linking_status function-based view."""
@@ -563,36 +467,28 @@ class TestProviderLinkingStatus:
         """Create API request factory."""
         return APIRequestFactory()
 
-    def test_status_missing_ehr_user_id(self, factory):
-        """Test status returns error when ehr_user_id is missing."""
-        request = factory.get("/api/base/link/withings/status/")
-        request.user = MagicMock(is_authenticated=False)
+    def test_status_requires_authentication(self, factory):
+        """Test status refuses an anonymous caller."""
+        request = factory.get("/api/base/link/withings/status/?ehr_user_id=test-user")
 
         response = provider_linking_status(request, "withings")
 
-        assert response.status_code == 400
-        assert "No EHR user ID provided" in response.data["error"]
+        assert response.status_code == 401
 
-    def test_status_user_not_found(self, factory):
-        """Test status returns 404 for non-existent user."""
-        request = factory.get("/api/base/link/withings/status/?ehr_user_id=nonexistent")
-        request.user = MagicMock(is_authenticated=False)
+    def test_status_refuses_another_patients_id(self, factory):
+        """Test status refuses an ehr_user_id that is not the caller's."""
+        request = factory.get("/api/base/link/withings/status/?ehr_user_id=another-user")
+        force_authenticate(request, user=_caller())
 
-        # EHRUser is imported inside the function from base.models
-        with patch("base.models.EHRUser") as mock_ehr_user:
-            mock_ehr_user.DoesNotExist = Exception
-            mock_ehr_user.objects.get.side_effect = mock_ehr_user.DoesNotExist
+        response = provider_linking_status(request, "withings")
 
-            response = provider_linking_status(request, "withings")
-
-        assert response.status_code == 404
+        assert response.status_code == 403
 
     def test_status_returns_link_info(self, factory):
         """Test status returns link information for connected provider."""
-        request = factory.get("/api/base/link/withings/status/?ehr_user_id=test-user")
-        request.user = MagicMock(is_authenticated=False)
+        request = factory.get("/api/base/link/withings/status/")
+        force_authenticate(request, user=_caller())
 
-        mock_user = MagicMock()
         mock_link = MagicMock()
         mock_link.provider.name = "Withings"
         mock_link.provider.provider_type = "withings"
@@ -600,15 +496,10 @@ class TestProviderLinkingStatus:
         mock_link.provider.active = True
         mock_link.linked_at = None
 
-        # EHRUser and ProviderLink are imported inside the function
-        with patch("base.models.EHRUser") as mock_ehr_user:
-            mock_ehr_user.DoesNotExist = Exception
-            mock_ehr_user.objects.get.return_value = mock_user
+        with patch("base.views.ProviderLink") as mock_link_model:
+            mock_link_model.objects.filter.return_value = [mock_link]
 
-            with patch("base.models.ProviderLink") as mock_link_model:
-                mock_link_model.objects.filter.return_value = [mock_link]
-
-                response = provider_linking_status(request, "withings")
+            response = provider_linking_status(request, "withings")
 
         assert response.status_code == 200
         assert response.data["linked"] is True
@@ -626,10 +517,7 @@ class TestProviderLinkSuccessView:
     def test_success_view_renders_template(self, factory):
         """Test success view renders template when no deeplink configured."""
         request = factory.get("/api/base/link/success/")
-        request.session = {
-            "linking_provider": "withings",
-            "linking_ehr_user_id": "test-user",
-        }
+        request.session = _session(linking_provider="withings", linking_ehr_user_id="test-user")
 
         view = ProviderLinkSuccessView()
 
@@ -643,40 +531,38 @@ class TestProviderLinkSuccessView:
     def test_success_view_redirects_to_deeplink(self, factory):
         """Test success view redirects to deeplink when configured."""
         request = factory.get("/api/base/link/success/")
-        request.session = {
-            "linking_provider": "withings",
-            "linking_ehr_user_id": "test-user",
-            "linking_success_url": "myapp://oauth/success",
-        }
+        request.session = _session(
+            linking_provider="withings",
+            linking_ehr_user_id="test-user",
+            linking_success_url="iatros://ohe/oauth/success",
+        )
 
         view = ProviderLinkSuccessView()
         response = view.get(request)
 
         assert response.status_code == 200
         content = response.content.decode("utf-8")
-        assert "myapp://oauth/success" in content
+        assert "iatros://ohe/oauth/success" in content
         assert "provider=withings" in content
         assert "ehr_user_id=test-user" in content
         assert "status=success" in content
 
-    def test_success_view_clears_session(self, factory):
-        """Test success view clears session data after processing."""
+    def test_success_view_ends_the_session(self, factory):
+        """Test success view leaves the browser without a session once linking is done."""
         request = factory.get("/api/base/link/success/")
-        request.session = {
-            "linking_provider": "withings",
-            "linking_ehr_user_id": "test-user",
-            "linking_timestamp": "2024-01-15T10:00:00Z",
-            "linking_success_url": "myapp://success",
-            "linking_error_url": "myapp://error",
-        }
+        request.session = _session(
+            linking_provider="withings",
+            linking_ehr_user_id="test-user",
+            linking_timestamp="2024-01-15T10:00:00Z",
+            linking_success_url="iatros://ohe/success",
+            linking_error_url="iatros://ohe/error",
+            _auth_user_id="1",
+        )
 
         view = ProviderLinkSuccessView()
         view.get(request)
 
-        assert request.session.get("linking_provider") is None
-        assert request.session.get("linking_ehr_user_id") is None
-        assert request.session.get("linking_success_url") is None
-        assert request.session.get("linking_error_url") is None
+        assert dict(request.session.items()) == {}
 
 
 class TestProviderLinkErrorView:
@@ -727,62 +613,6 @@ class TestProviderLinkErrorView:
         assert "status=error" in content
 
 
-class TestTriggerDeviceSync:
-    """Tests for trigger_device_sync function-based view."""
-
-    @pytest.fixture
-    def factory(self):
-        """Create API request factory."""
-        return APIRequestFactory()
-
-    def test_trigger_missing_ehr_user_id(self, factory):
-        """Test trigger returns error when ehr_user_id is missing."""
-        request = factory.post("/api/base/sync/trigger/withings/", {}, format="json")
-        request.user = MagicMock(is_authenticated=False)
-        request.data = {}
-
-        response = trigger_device_sync(request, "withings")
-
-        assert response.status_code == 400
-        assert "No EHR user ID provided" in response.data["error"]
-
-    def test_trigger_user_not_found(self, factory):
-        """Test trigger returns 404 for non-existent user."""
-        request = factory.post("/api/base/sync/trigger/withings/", {"ehr_user_id": "nonexistent"}, format="json")
-        request.user = MagicMock(is_authenticated=False)
-        request.data = {"ehr_user_id": "nonexistent"}
-
-        # EHRUser is imported inside the function from base.models
-        with patch("base.models.EHRUser") as mock_ehr_user:
-            mock_ehr_user.DoesNotExist = Exception
-            mock_ehr_user.objects.get.side_effect = mock_ehr_user.DoesNotExist
-
-            response = trigger_device_sync(request, "withings")
-
-        assert response.status_code == 404
-
-    def test_trigger_no_provider_link(self, factory):
-        """Test trigger returns 404 when no provider link exists."""
-        request = factory.post("/api/base/sync/trigger/withings/", {"ehr_user_id": "test-user"}, format="json")
-        request.user = MagicMock(is_authenticated=False)
-        request.data = {"ehr_user_id": "test-user"}
-
-        mock_user = MagicMock()
-
-        # EHRUser and ProviderLink are imported inside the function
-        with patch("base.models.EHRUser") as mock_ehr_user:
-            mock_ehr_user.DoesNotExist = Exception
-            mock_ehr_user.objects.get.return_value = mock_user
-
-            with patch("base.models.ProviderLink") as mock_link_model:
-                mock_link_model.objects.filter.return_value.first.return_value = None
-
-                response = trigger_device_sync(request, "withings")
-
-        assert response.status_code == 404
-        assert "No active" in response.data["error"]
-
-
 class TestUnlinkProvider:
     """Tests for unlink_provider function-based view."""
 
@@ -791,67 +621,38 @@ class TestUnlinkProvider:
         """Create API request factory."""
         return APIRequestFactory()
 
-    def test_unlink_missing_ehr_user_id(self, factory):
-        """Test unlink returns error when ehr_user_id is missing."""
-        request = factory.post("/api/base/unlink/withings/", {}, format="json")
-        request.user = MagicMock(is_authenticated=False)
-        request.data = {}
-        request.query_params = {}
+    def test_unlink_requires_authentication(self, factory):
+        """Test unlink refuses an anonymous caller."""
+        request = factory.post("/api/base/unlink/withings/", {"ehr_user_id": "test-user"}, format="json")
 
         response = unlink_provider(request, "withings")
 
-        assert response.status_code == 400
-        assert "No EHR user ID provided" in response.data["error"]
+        assert response.status_code == 401
 
     def test_unlink_unsupported_provider(self, factory):
         """Test unlink returns error for unsupported provider."""
         request = factory.post("/api/base/unlink/unsupported/", {"ehr_user_id": "test-user"}, format="json")
-        request.user = MagicMock(is_authenticated=False)
-        request.data = {"ehr_user_id": "test-user"}
-        request.query_params = {}
+        force_authenticate(request, user=_caller())
 
         response = unlink_provider(request, "unsupported")
 
         assert response.status_code == 400
         assert "Unsupported provider" in response.data["error"]
 
-    def test_unlink_user_not_found(self, factory):
-        """Test unlink returns 404 for non-existent user."""
-        request = factory.post("/api/base/unlink/withings/", {"ehr_user_id": "nonexistent"}, format="json")
-        request.user = MagicMock(is_authenticated=False)
-        request.data = {"ehr_user_id": "nonexistent"}
-        request.query_params = {}
-
-        with patch("base.views.EHRUser") as mock_ehr_user:
-            mock_ehr_user.DoesNotExist = Exception
-            mock_ehr_user.objects.get.side_effect = mock_ehr_user.DoesNotExist
-
-            response = unlink_provider(request, "withings")
-
-        assert response.status_code == 404
-
     def test_unlink_success(self, factory):
         """Test successful provider unlinking."""
         request = factory.post("/api/base/unlink/withings/", {"ehr_user_id": "test-user"}, format="json")
-        request.user = MagicMock(is_authenticated=False)
-        request.data = {"ehr_user_id": "test-user"}
-        request.query_params = {}
+        force_authenticate(request, user=_caller())
 
-        mock_user = MagicMock()
+        # UserSocialAuth is imported inside the function from social_django.models
+        with patch("social_django.models.UserSocialAuth") as mock_social_model:
+            mock_social_model.DoesNotExist = Exception
+            mock_social_model.objects.filter.return_value.delete.return_value = (
+                1,
+                {"social_django.UserSocialAuth": 1},
+            )
 
-        with patch("base.views.EHRUser") as mock_ehr_user:
-            mock_ehr_user.DoesNotExist = Exception
-            mock_ehr_user.objects.get.return_value = mock_user
-
-            # UserSocialAuth is imported inside the function from social_django.models
-            with patch("social_django.models.UserSocialAuth") as mock_social_model:
-                mock_social_model.DoesNotExist = Exception
-                mock_social_model.objects.filter.return_value.delete.return_value = (
-                    1,
-                    {"social_django.UserSocialAuth": 1},
-                )
-
-                response = unlink_provider(request, "withings")
+            response = unlink_provider(request, "withings")
 
         assert response.status_code == 200
         assert response.data["status"] == "unlinked"
@@ -859,25 +660,17 @@ class TestUnlinkProvider:
     def test_unlink_no_connection_found(self, factory):
         """Test unlink returns 404 when no connection exists."""
         request = factory.post("/api/base/unlink/withings/", {"ehr_user_id": "test-user"}, format="json")
-        request.user = MagicMock(is_authenticated=False)
-        request.data = {"ehr_user_id": "test-user"}
-        request.query_params = {}
+        force_authenticate(request, user=_caller())
 
-        mock_user = MagicMock()
+        # UserSocialAuth is imported inside the function
+        with patch("social_django.models.UserSocialAuth") as mock_social_model:
+            mock_social_model.DoesNotExist = Exception
+            mock_social_model.objects.filter.return_value.delete.return_value = (0, {})
 
-        with patch("base.views.EHRUser") as mock_ehr_user:
-            mock_ehr_user.DoesNotExist = Exception
-            mock_ehr_user.objects.get.return_value = mock_user
+            with patch("base.views.ProviderLink") as mock_link_model:
+                mock_link_model.objects.filter.return_value.first.return_value = None
 
-            # UserSocialAuth is imported inside the function
-            with patch("social_django.models.UserSocialAuth") as mock_social_model:
-                mock_social_model.DoesNotExist = Exception
-                mock_social_model.objects.filter.return_value.delete.return_value = (0, {})
-
-                with patch("base.views.ProviderLink") as mock_link_model:
-                    mock_link_model.objects.filter.return_value.first.return_value = None
-
-                    response = unlink_provider(request, "withings")
+                response = unlink_provider(request, "withings")
 
         assert response.status_code == 404
         assert "No withings connection found" in response.data["error"]
@@ -885,26 +678,19 @@ class TestUnlinkProvider:
     def test_unlink_cleans_up_orphan_link(self, factory):
         """Test unlink cleans up orphan ProviderLink when UserSocialAuth doesn't exist."""
         request = factory.post("/api/base/unlink/withings/", {"ehr_user_id": "test-user"}, format="json")
-        request.user = MagicMock(is_authenticated=False)
-        request.data = {"ehr_user_id": "test-user"}
-        request.query_params = {}
+        force_authenticate(request, user=_caller())
 
-        mock_user = MagicMock()
         mock_orphan_link = MagicMock()
 
-        with patch("base.views.EHRUser") as mock_ehr_user:
-            mock_ehr_user.DoesNotExist = Exception
-            mock_ehr_user.objects.get.return_value = mock_user
+        # UserSocialAuth is imported inside the function
+        with patch("social_django.models.UserSocialAuth") as mock_social_model:
+            mock_social_model.DoesNotExist = Exception
+            mock_social_model.objects.filter.return_value.delete.return_value = (0, {})
 
-            # UserSocialAuth is imported inside the function
-            with patch("social_django.models.UserSocialAuth") as mock_social_model:
-                mock_social_model.DoesNotExist = Exception
-                mock_social_model.objects.filter.return_value.delete.return_value = (0, {})
+            with patch("base.views.ProviderLink") as mock_link_model:
+                mock_link_model.objects.filter.return_value.first.return_value = mock_orphan_link
 
-                with patch("base.views.ProviderLink") as mock_link_model:
-                    mock_link_model.objects.filter.return_value.first.return_value = mock_orphan_link
-
-                    response = unlink_provider(request, "withings")
+                response = unlink_provider(request, "withings")
 
         assert response.status_code == 200
         assert "orphan link" in response.data["message"]

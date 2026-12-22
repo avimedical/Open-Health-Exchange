@@ -7,6 +7,7 @@ from base.views import (
     ProviderLinkErrorView,
     ProviderLinkSuccessView,
     ProviderViewSet,
+    create_provider_link,
     provider_linking_status,
     unlink_provider,
 )
@@ -23,6 +24,7 @@ urlpatterns = [
     path("link/success/", ProviderLinkSuccessView.as_view(), name="provider-link-success"),
     path("link/error/", ProviderLinkErrorView.as_view(), name="provider-link-error"),
     path("link/<str:provider>/", InitiateProviderLinkingView.as_view(), name="initiate-provider-linking"),
+    path("link/<str:provider>/start/", create_provider_link, name="create-provider-link"),
     path("link/<str:provider>/status/", provider_linking_status, name="provider-linking-status"),
     path("link/<str:provider>/unlink/", unlink_provider, name="unlink-provider"),
 ]
