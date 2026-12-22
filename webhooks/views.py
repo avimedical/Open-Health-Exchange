@@ -12,9 +12,11 @@ from django.http import HttpResponse, HttpResponseBadRequest, HttpResponseForbid
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
+from mozilla_django_oidc.contrib.drf import OIDCAuthentication
 from rest_framework import status
-from rest_framework.decorators import api_view, permission_classes
-from rest_framework.permissions import AllowAny
+from rest_framework.authentication import SessionAuthentication, TokenAuthentication
+from rest_framework.decorators import api_view, authentication_classes, permission_classes
+from rest_framework.permissions import AllowAny, IsAdminUser
 from rest_framework.response import Response
 
 # Import our health data sync infrastructure
@@ -327,6 +329,7 @@ def webhook_health_check(request):
 
 @csrf_exempt
 @api_view(["GET"])
+@permission_classes([AllowAny])
 def webhook_metrics_endpoint(request):
     """
     Webhook metrics endpoint for monitoring
@@ -353,7 +356,8 @@ def webhook_metrics_endpoint(request):
 
 
 @api_view(["GET"])
-@permission_classes([AllowAny])
+@authentication_classes([OIDCAuthentication, TokenAuthentication, SessionAuthentication])
+@permission_classes([IsAdminUser])
 def debug_withings_subscriptions(request):
     """
     Debug endpoint to check active Withings subscriptions for a user
