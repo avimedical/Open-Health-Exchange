@@ -32,6 +32,7 @@ else:
     FitbitClient = Any  # runtime placeholder for type checking
 
 from django.conf import settings
+from django.db import transaction
 from social_django.models import UserSocialAuth
 
 from metrics.collectors import metrics
@@ -228,7 +229,11 @@ class UnifiedHealthDataClient:
         except TokenExpiredError:
             # Try token refresh once
             try:
-                self._refresh_token(social_auth, query.provider)
+                # One refresh per user: parallel syncs wait here and reuse the rotated token
+                with transaction.atomic():
+                    locked = UserSocialAuth.objects.select_for_update().get(pk=social_auth.pk)
+                    if locked.extra_data.get("access_token") == access_token:
+                        self._refresh_token(locked, query.provider)
                 # Refresh from DB to ensure we have the latest token data
                 social_auth.refresh_from_db()
                 # Reset circuit breaker after successful token refresh to allow retry
@@ -1463,7 +1468,8 @@ class UnifiedHealthDataClient:
             "refresh_token": refresh_token,
         }
 
-        response = self.session.post(token_url, data=data)
+        # The caller holds a row lock, so this has to end soon even with connect retries
+        response = self.session.post(token_url, data=data, timeout=(3, 10))
         response.raise_for_status()
         token_data = response.json()
 
