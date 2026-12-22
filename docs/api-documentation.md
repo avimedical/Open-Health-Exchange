@@ -33,15 +33,15 @@ If an unsupported version is requested, the API returns `406 Not Acceptable`.
 graph LR
     subgraph "Authentication Methods"
         A[Anonymous Access<br/>Public Endpoints]
-        B[Query Parameter<br/>ehr_user_id]
-        C[OAuth2/OIDC<br/>EHR Integration]
-        D[Bearer Token<br/>JWT]
+        B[Signed Link<br/>link_token]
+        C[OAuth2/OIDC<br/>Bearer Token]
+        D[DRF Token]
     end
 
     subgraph "Endpoints"
         A --> E[Provider Capabilities<br/>Health Checks]
-        B --> F[User-Specific Data<br/>Status Queries]
-        C --> G[Provider Linking<br/>Administrative Tasks]
+        B --> F[Provider Linking<br/>in the Browser]
+        C --> G[User-Specific Data<br/>Status, Linking, Sync]
         D --> H[Programmatic Access<br/>API Integration]
     end
 ```
@@ -51,12 +51,15 @@ graph LR
 ```http
 Content-Type: application/json
 Accept: application/json
+Authorization: Bearer <access token>
 ```
+
+`Authorization` is required on every route except the public ones (provider list and capabilities, the provider
+webhooks, the root view); without it they answer 401.
 
 ### Optional Headers
 
 ```http
-Authorization: Bearer <jwt_token>
 X-Request-ID: <unique_request_id>
 ```
 
@@ -128,8 +131,11 @@ GET /api/base/providers/capabilities/
 GET /api/base/sync/status/?ehr_user_id={user_id}&provider={provider}
 ```
 
+All `/api/base/sync/` and `/api/base/link/` routes act for the authenticated user (OIDC bearer token).
+`ehr_user_id` is optional; one that is not the caller's own gets 403, and a request without authentication gets 401.
+
 **Parameters:**
-- `ehr_user_id` (required): EHR user identifier
+- `ehr_user_id` (optional): must be the authenticated user's own EHR user identifier
 - `provider` (optional): Specific provider (withings, fitbit)
 
 **Response (Single Provider):**
@@ -221,13 +227,33 @@ Content-Type: application/json
 
 #### Initiate Provider Linking
 
+The app asks for a signed, single-use link (valid 10 minutes) with the user's token, then opens it in the browser:
+
 ```http
-GET /api/base/link/{provider}/?ehr_user_id={user_id}
+POST /api/base/link/{provider}/start/
+Authorization: Bearer <access token>
+
+{"success_url": "iatros://ohe/oauth/callback/success/withings/", "error_url": "iatros://ohe/oauth/callback/error/withings/"}
+```
+
+`success_url` and `error_url` are optional; when sent, they must be app deeplinks starting with `iatros://ohe/`, or
+the call answers 400.
+
+```json
+{"path": "/api/base/link/withings/?link_token=...", "expires_in": 600}
+```
+
+```http
+GET /api/base/link/{provider}/?link_token={link_token}
 ```
 
 **Parameters:**
 - `provider` (required): Provider type (withings, fitbit)
-- `ehr_user_id` (required): EHR user identifier
+- `link_token` (required): from the start call above; without it the call answers 401
+
+**Deprecated:** `GET /api/base/link/{provider}/?ehr_user_id={user_id}&success_url=...&error_url=...` still works for
+app versions released before the signed link, with the same `iatros://ohe/` rule for both URLs. Each use is logged,
+and it will be removed.
 
 **Response:**
 ```http
@@ -698,23 +724,24 @@ Retry-After: 60
 # 1. Check provider capabilities
 curl -X GET "https://api.open-health-exchange.org/api/base/providers/capabilities/"
 
-# 2. Initiate provider connection
-curl -X GET "https://api.open-health-exchange.org/api/base/link/withings/?ehr_user_id=user-12345"
-# -> Returns OAuth2 redirect URL
+# 2. Initiate provider connection: get a signed link, then open it in the browser
+curl -X POST "https://api.open-health-exchange.org/api/base/link/withings/start/" \
+  -H "Authorization: Bearer $ACCESS_TOKEN"
+# -> {"path": "/api/base/link/withings/?link_token=...", "expires_in": 600}
 
 # 3. After OAuth completion, check connection status
-curl -X GET "https://api.open-health-exchange.org/api/base/link/withings/status/?ehr_user_id=user-12345"
+curl -X GET "https://api.open-health-exchange.org/api/base/link/withings/status/" \
+  -H "Authorization: Bearer $ACCESS_TOKEN"
 
 # 4. Trigger initial device sync
 curl -X POST "https://api.open-health-exchange.org/api/base/sync/trigger_device_sync/" \
+  -H "Authorization: Bearer $ACCESS_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{
-    "ehr_user_id": "user-12345",
-    "provider": "withings"
-  }'
+  -d '{"provider": "withings"}'
 
 # 5. Check sync status
-curl -X GET "https://api.open-health-exchange.org/api/base/sync/status/?ehr_user_id=user-12345&provider=withings"
+curl -X GET "https://api.open-health-exchange.org/api/base/sync/status/?provider=withings" \
+  -H "Authorization: Bearer $ACCESS_TOKEN"
 ```
 
 ### Webhook Testing
@@ -742,29 +769,24 @@ curl -X POST "http://localhost:8000/webhooks/withings/" \
 import requests
 
 class OpenHealthExchangeClient:
-    def __init__(self, base_url="https://api.open-health-exchange.org"):
+    def __init__(self, access_token, base_url="https://api.open-health-exchange.org"):
         self.base_url = base_url
         self.session = requests.Session()
+        self.session.headers["Authorization"] = f"Bearer {access_token}"
 
     def get_provider_capabilities(self):
         """Get supported providers and capabilities"""
         response = self.session.get(f"{self.base_url}/api/base/providers/capabilities/")
         return response.json()
 
-    def initiate_provider_connection(self, provider, ehr_user_id):
-        """Start OAuth flow for provider connection"""
-        response = self.session.get(
-            f"{self.base_url}/api/base/link/{provider}/",
-            params={"ehr_user_id": ehr_user_id},
-            allow_redirects=False
-        )
-        return response.headers.get("Location")
+    def initiate_provider_connection(self, provider):
+        """Get the single-use link that starts the OAuth flow, to open in the user's browser"""
+        response = self.session.post(f"{self.base_url}/api/base/link/{provider}/start/")
+        return f"{self.base_url}{response.json()['path']}"
 
-    def get_sync_status(self, ehr_user_id, provider=None):
-        """Get synchronization status"""
-        params = {"ehr_user_id": ehr_user_id}
-        if provider:
-            params["provider"] = provider
+    def get_sync_status(self, provider=None):
+        """Get the synchronization status of the user the token names"""
+        params = {"provider": provider} if provider else {}
 
         response = self.session.get(
             f"{self.base_url}/api/base/sync/status/",
@@ -772,30 +794,27 @@ class OpenHealthExchangeClient:
         )
         return response.json()
 
-    def trigger_device_sync(self, ehr_user_id, provider):
-        """Trigger manual device synchronization"""
+    def trigger_device_sync(self, provider):
+        """Trigger manual device synchronization for the user the token names"""
         response = self.session.post(
             f"{self.base_url}/api/base/sync/trigger_device_sync/",
-            json={
-                "ehr_user_id": ehr_user_id,
-                "provider": provider
-            }
+            json={"provider": provider}
         )
         return response.json()
 
 # Usage example
-client = OpenHealthExchangeClient()
+client = OpenHealthExchangeClient(access_token="<the user's access token>")
 
 # Get capabilities
 capabilities = client.get_provider_capabilities()
 print(f"Supported providers: {capabilities['supported_providers']}")
 
 # Initiate connection
-oauth_url = client.initiate_provider_connection("withings", "user-12345")
+oauth_url = client.initiate_provider_connection("withings")
 print(f"Complete OAuth at: {oauth_url}")
 
 # Check status
-status = client.get_sync_status("user-12345", "withings")
+status = client.get_sync_status("withings")
 print(f"Sync status: {status['status']}")
 ```
 
@@ -803,8 +822,9 @@ print(f"Sync status: {status['status']}")
 
 ```javascript
 class OpenHealthExchangeClient {
-  constructor(baseUrl = 'https://api.open-health-exchange.org') {
+  constructor(accessToken, baseUrl = 'https://api.open-health-exchange.org') {
     this.baseUrl = baseUrl;
+    this.headers = { Authorization: `Bearer ${accessToken}` };
   }
 
   async getProviderCapabilities() {
@@ -812,43 +832,42 @@ class OpenHealthExchangeClient {
     return response.json();
   }
 
-  async initiateProviderConnection(provider, ehrUserId) {
-    const response = await fetch(
-      `${this.baseUrl}/api/base/link/${provider}/?ehr_user_id=${ehrUserId}`,
-      { redirect: 'manual' }
-    );
-    return response.headers.get('location');
+  async initiateProviderConnection(provider) {
+    const response = await fetch(`${this.baseUrl}/api/base/link/${provider}/start/`, {
+      method: 'POST',
+      headers: this.headers,
+    });
+    const { path } = await response.json();
+    return `${this.baseUrl}${path}`;
   }
 
-  async getSyncStatus(ehrUserId, provider = null) {
-    const params = new URLSearchParams({ ehr_user_id: ehrUserId });
-    if (provider) params.append('provider', provider);
+  async getSyncStatus(provider = null) {
+    const params = new URLSearchParams(provider ? { provider } : {});
 
-    const response = await fetch(`${this.baseUrl}/api/base/sync/status/?${params}`);
+    const response = await fetch(`${this.baseUrl}/api/base/sync/status/?${params}`, {
+      headers: this.headers,
+    });
     return response.json();
   }
 
-  async triggerDeviceSync(ehrUserId, provider) {
+  async triggerDeviceSync(provider) {
     const response = await fetch(`${this.baseUrl}/api/base/sync/trigger_device_sync/`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        ehr_user_id: ehrUserId,
-        provider: provider
-      })
+      headers: { ...this.headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ provider })
     });
     return response.json();
   }
 }
 
 // Usage
-const client = new OpenHealthExchangeClient();
+const client = new OpenHealthExchangeClient('<the user\'s access token>');
 
 (async () => {
   const capabilities = await client.getProviderCapabilities();
   console.log('Supported providers:', capabilities.supported_providers);
 
-  const oauthUrl = await client.initiateProviderConnection('fitbit', 'user-12345');
+  const oauthUrl = await client.initiateProviderConnection('fitbit');
   console.log('Complete OAuth at:', oauthUrl);
 })();
 ```

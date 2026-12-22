@@ -28,6 +28,7 @@ class TestUnlinkProviderView(TestCase):
             provider_type="withings",
             active=True,
         )
+        self.client.force_authenticate(user=self.user)
 
     def test_unlink_provider_success(self):
         """Test successful provider unlinking."""
@@ -59,27 +60,28 @@ class TestUnlinkProviderView(TestCase):
         # Verify provider link was deleted (via signal)
         self.assertFalse(ProviderLink.objects.filter(user=self.user, provider=self.provider).exists())
 
-    def test_unlink_provider_missing_ehr_user_id(self):
-        """Test error when ehr_user_id is not provided."""
+    def test_unlink_provider_without_ehr_user_id_unlinks_the_caller(self):
+        """Test the caller's own provider is unlinked when no ehr_user_id is sent."""
+        UserSocialAuth.objects.create(user=self.user, provider="withings", uid="12345")
+
         response = self.client.post(
             "/api/base/link/withings/unlink/",
             {},
             format="json",
         )
 
-        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
-        self.assertIn("error", response.data)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["ehr_user_id"], "test-user-123")
 
-    def test_unlink_provider_user_not_found(self):
-        """Test error when user is not found."""
+    def test_unlink_provider_refuses_another_patients_id(self):
+        """Test an ehr_user_id that is not the caller's is refused."""
         response = self.client.post(
             "/api/base/link/withings/unlink/",
-            {"ehr_user_id": "nonexistent-user"},
+            {"ehr_user_id": "another-user"},
             format="json",
         )
 
-        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
-        self.assertIn("not found", response.data["error"])
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
 
     def test_unlink_provider_unsupported_provider(self):
         """Test error for unsupported provider."""

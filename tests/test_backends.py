@@ -5,7 +5,7 @@ Tests for OAuth2 authentication backends (Withings, Fitbit, OIDC).
 from unittest.mock import MagicMock, patch
 
 import pytest
-from social_core.exceptions import AuthStateMissing, AuthTokenError
+from social_core.exceptions import AuthStateForbidden, AuthStateMissing, AuthTokenError
 
 from base.backends import FitbitOAuth2, OidcAuthenticationBackend, WithingsOAuth2
 
@@ -128,25 +128,28 @@ class TestWithingsOAuth2:
 
         assert user_id == "fallback-user"
 
-    def test_get_session_state(self, backend):
-        """Test get_session_state retrieves state from session."""
-        backend.strategy.session["withings_state"] = "test-state"
-
-        state = backend.get_session_state()
-
-        assert state == "test-state"
-
     def test_validate_state_success(self, backend):
-        """Test validate_state returns state when present."""
+        """Test validate_state returns state when the callback's state is the session's."""
         backend.strategy.session["withings_state"] = "valid-state"
+        backend.data = {"state": "valid-state"}
 
         state = backend.validate_state()
 
         assert state == "valid-state"
 
     def test_validate_state_missing(self, backend):
-        """Test validate_state raises exception when state missing."""
+        """Test validate_state raises exception when the session has no state."""
+        backend.data = {"state": "some-state"}
+
         with pytest.raises(AuthStateMissing):
+            backend.validate_state()
+
+    def test_validate_state_mismatch(self, backend):
+        """Test validate_state raises exception when the callback's state is not the session's."""
+        backend.strategy.session["withings_state"] = "expected-state"
+        backend.data = {"state": "different-state"}
+
+        with pytest.raises(AuthStateForbidden):
             backend.validate_state()
 
     def test_auth_complete_passes_authenticated_user(self, backend):
