@@ -424,7 +424,6 @@ class TestFindExistingObservation:
 
         mock_fhir_client.find_resource_by_identifier.side_effect = Exception("Search error")
 
-        result = publisher._find_existing_observation(observation)
-
-        # Should return None on error (allowing the observation to be created)
-        assert result is None
+        # An unanswered check must not lead to an unchecked create
+        with pytest.raises(Exception, match="Search error"):
+            publisher._find_existing_observation(observation)

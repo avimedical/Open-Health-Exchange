@@ -149,7 +149,7 @@ class HealthDataPublisher:
 
         except Exception as e:
             logger.debug(f"Error checking for existing observation: {e}")
-            return None
+            raise  # creating unchecked would store the reading twice
 
     def publish_health_bundle(self, bundle: dict[str, Any]) -> dict[str, Any]:
         """

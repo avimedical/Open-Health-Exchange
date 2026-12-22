@@ -8,6 +8,7 @@ from typing import Any
 
 from django.db import close_old_connections
 from huey import crontab
+from huey.exceptions import CancelExecution
 
 from base.models import EHRUser, ProviderLink
 from open_health_exchange.settings import HUEY
@@ -24,7 +25,7 @@ from .result_serialization import result_to_dict
 logger = logging.getLogger(__name__)
 
 
-@HUEY.task(priority=1)  # High priority for real-time sync
+@HUEY.task(priority=1, retries=3, retry_delay=300)  # High priority for real-time sync
 def sync_user_health_data_realtime(
     user_id: str,
     provider_name: str,
@@ -91,18 +92,22 @@ def sync_user_health_data_realtime(
         except Exception as e:
             logger.warning(f"Could not update provider link: {e}")
 
+        _retry_if_publish_failed(result)
+
         result_dict = result_to_dict(result)
 
         logger.info(f"Real-time health data sync completed for user {user_id}: {result_dict}")
         return result_dict
 
+    except CancelExecution:
+        raise
     except Exception as e:
         error_msg = f"Unexpected error in real-time health data sync for user {user_id}: {e}"
         logger.error(error_msg)
         return {"error": error_msg, "success": False}
 
 
-@HUEY.task(priority=3)  # Medium priority for scheduled sync
+@HUEY.task(priority=3, retries=3, retry_delay=300)  # Medium priority for scheduled sync
 def sync_user_health_data_incremental(
     user_id: str, provider_name: str, data_types: list[str] | None = None
 ) -> dict[str, Any]:
@@ -163,18 +168,22 @@ def sync_user_health_data_incremental(
         except Exception as e:
             logger.warning(f"Could not update provider link: {e}")
 
+        _retry_if_publish_failed(result)
+
         result_dict = result_to_dict(result)
 
         logger.info(f"Incremental health data sync completed for user {user_id}: {result_dict}")
         return result_dict
 
+    except CancelExecution:
+        raise
     except Exception as e:
         error_msg = f"Unexpected error in incremental health data sync for user {user_id}: {e}"
         logger.error(error_msg)
         return {"error": error_msg, "success": False}
 
 
-@HUEY.task(priority=4)  # Low priority for initial sync
+@HUEY.task(priority=4, retries=3, retry_delay=300)  # Low priority for initial sync
 def sync_user_health_data_initial(
     user_id: str, provider_name: str, lookback_days: int = 30, data_types: list[str] | None = None
 ) -> dict[str, Any]:
@@ -238,11 +247,15 @@ def sync_user_health_data_initial(
         except Exception as e:
             logger.warning(f"Could not update provider link: {e}")
 
+        _retry_if_publish_failed(result)
+
         result_dict = result_to_dict(result)
 
         logger.info(f"Initial health data sync completed for user {user_id}: {result_dict}")
         return result_dict
 
+    except CancelExecution:
+        raise
     except Exception as e:
         error_msg = f"Unexpected error in initial health data sync for user {user_id}: {e}"
         logger.error(error_msg)
@@ -306,6 +319,12 @@ def nightly_health_data_sync() -> list[dict]:
 
     logger.info(f"Nightly health data sync completed. Queued {len(sync_results)} sync tasks")
     return sync_results
+
+
+def _retry_if_publish_failed(result) -> None:
+    # Readings already stored are found by identifier, so the whole sync can run again
+    if result.errors and result.records_transformed:
+        raise CancelExecution()
 
 
 def _update_provider_link_health_sync_info(user: EHRUser, provider: Provider, result) -> None:
