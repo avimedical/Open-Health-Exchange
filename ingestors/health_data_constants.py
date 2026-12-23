@@ -141,6 +141,7 @@ class HealthSyncResult:
     success: bool = False
     sync_timestamp: str = field(default_factory=_create_fhir_timestamp)
     processing_time_ms: int = 0
+    publish_retryable: bool = False
 
 
 # LOINC codes for health data types

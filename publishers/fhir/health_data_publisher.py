@@ -5,6 +5,7 @@ Health Data Publisher for managing FHIR health data resources
 import logging
 from typing import Any
 
+import requests
 from django.conf import settings
 
 from ingestors.health_data_constants import HealthDataType, Provider
@@ -12,6 +13,12 @@ from ingestors.health_data_constants import HealthDataType, Provider
 from .client import FHIRClient
 
 logger = logging.getLogger(__name__)
+
+
+def _is_temporary(error: Exception) -> bool:
+    if isinstance(error, requests.HTTPError) and error.response is not None:
+        return error.response.status_code == 429 or error.response.status_code >= 500
+    return isinstance(error, requests.ConnectionError | requests.Timeout | requests.exceptions.ChunkedEncodingError)
 
 
 class HealthDataPublisher:
@@ -38,6 +45,7 @@ class HealthDataPublisher:
             "published_successfully": 0,
             "failed_observations": 0,
             "errors": [],
+            "retryable": False,
             "published_ids": [],
             "batch_results": [],
         }
@@ -55,6 +63,7 @@ class HealthDataPublisher:
                 result["published_successfully"] += batch_result.get("successful", 0)
                 result["failed_observations"] += batch_result.get("failed", 0)
                 result["errors"].extend(batch_result.get("errors", []))
+                result["retryable"] |= batch_result.get("retryable", False)
                 result["published_ids"].extend(batch_result.get("published_ids", []))
                 result["batch_results"].append(batch_result)
 
@@ -86,6 +95,7 @@ class HealthDataPublisher:
             "successful": 0,
             "failed": 0,
             "errors": [],
+            "retryable": False,
             "published_ids": [],
         }
 
@@ -115,6 +125,7 @@ class HealthDataPublisher:
                 errors = batch_result.get("errors", [])
                 errors.append(error_msg)
                 batch_result["errors"] = errors
+                batch_result["retryable"] |= _is_temporary(e)
                 logger.error(error_msg)
 
         return batch_result

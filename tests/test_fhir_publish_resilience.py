@@ -53,6 +53,66 @@ def test_one_connection_for_all_readings():
     assert server.connections == 1
 
 
+def fhir_response(status, body=b"{}"):
+    response = requests.Response()
+    response.status_code = status
+    response._content = body
+    return response
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize(
+    "outcomes, retried",
+    [
+        ([400], False),
+        ([422], False),
+        ([429], True),
+        ([503], True),
+        ([requests.exceptions.ReadTimeout], True),
+        ([requests.exceptions.ConnectionError], True),
+        ([400, 503], True),
+        ([503, 422], True),
+    ],
+)
+def test_sync_is_retried_only_for_errors_that_can_go_away(settings, outcomes, retried):
+    settings.FHIR_BASE_URL = "https://fhir.invalid/fhir"
+    settings.FHIR_AUTH_TOKEN_VALUE = "token"
+    get_user_model().objects.create(username="user-1")
+    readings = [
+        HealthDataRecord(
+            provider=Provider.WITHINGS,
+            user_id="user-1",
+            data_type=HealthDataType.HEART_RATE,
+            timestamp=datetime(2023, 11, 14, hour, tzinfo=UTC),
+            value=70.0,
+            unit="bpm",
+        )
+        for hour in range(len(outcomes))
+    ]
+    creates = iter(outcomes)
+
+    def fhir(method, url, **kwargs):
+        if method.upper() == "GET":
+            return fhir_response(200, b'{"resourceType": "Bundle", "total": 0}')
+        outcome = next(creates)
+        if isinstance(outcome, int):
+            return fhir_response(outcome)
+        raise outcome
+
+    HUEY.flush()
+    with (
+        patch("ingestors.health_data_service.HealthDataSyncService._fetch_health_data", return_value=readings),
+        patch("requests.sessions.Session.request", side_effect=fhir),
+    ):
+        result = HUEY.execute(sync_user_health_data_realtime.s("user-1", "withings", [HealthDataType.HEART_RATE.value]))
+    scheduled = HUEY.scheduled_count()
+    HUEY.flush()
+
+    assert scheduled == int(retried)
+    if not retried:
+        assert len(result["errors"]) == 1
+
+
 @pytest.mark.django_db(transaction=True)
 def test_sync_is_retried_when_fhir_cannot_be_reached(settings):
     settings.FHIR_BASE_URL = "https://fhir.invalid/fhir"

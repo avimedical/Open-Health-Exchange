@@ -323,7 +323,7 @@ def nightly_health_data_sync() -> list[dict]:
 
 def _retry_if_publish_failed(result) -> None:
     # Readings already stored are found by identifier, so the whole sync can run again
-    if result.errors and result.records_transformed:
+    if result.publish_retryable:
         raise CancelExecution()
 
 
