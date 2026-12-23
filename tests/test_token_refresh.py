@@ -9,12 +9,13 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from django.contrib.auth import get_user_model
-from django.db import connection
+from django.db import connection, transaction
 from social_django.models import UserSocialAuth
 
 from ingestors.api_clients import TokenExpiredError, UnifiedHealthDataClient
 from ingestors.circuit_breaker import get_withings_circuit_breaker
 from ingestors.health_data_constants import DateRange, HealthDataType, Provider
+from ingestors.health_data_service import HealthDataSyncService
 
 
 class FakeWithings:
@@ -45,8 +46,14 @@ class FakeWithings:
         return response
 
 
+def set_lock_timeout(value):
+    with connection.cursor() as cursor:
+        cursor.execute(f"SET lock_timeout = {value}")
+
+
 @pytest.mark.django_db(transaction=True)
-def test_parallel_syncs_refresh_the_token_once():
+@pytest.mark.parametrize("session_lock_timeout", ["0", "100"])
+def test_parallel_syncs_refresh_the_token_once(session_lock_timeout):
     user = get_user_model().objects.create(username="user-1")
     UserSocialAuth.objects.create(
         user=user, provider="withings", uid="1", extra_data={"access_token": "a1", "refresh_token": "r1"}
@@ -60,8 +67,10 @@ def test_parallel_syncs_refresh_the_token_once():
         client = UnifiedHealthDataClient()
         client.session.post = withings.post
         try:
+            set_lock_timeout(session_lock_timeout)
             fetched.append(client.get_health_data(Provider.WITHINGS, HealthDataType.HEART_RATE, "user-1", date_range))
         finally:
+            set_lock_timeout("DEFAULT")
             connection.close()
 
     workers = [threading.Thread(target=sync) for _ in range(2)]
@@ -73,6 +82,49 @@ def test_parallel_syncs_refresh_the_token_once():
     assert [len(records) for records in fetched] == [1, 1]
     assert withings.refreshed_with == ["r1"]
     assert UserSocialAuth.objects.get(user=user).extra_data["refresh_token"] == "r2"
+
+
+@pytest.mark.django_db(transaction=True)
+def test_sync_fails_when_the_token_lock_cannot_be_had(settings):
+    settings.FHIR_BASE_URL = "https://fhir.invalid/fhir"
+    settings.FHIR_AUTH_TOKEN_VALUE = "token"
+    user = get_user_model().objects.create(username="user-1")
+    social_auth = UserSocialAuth.objects.create(
+        user=user, provider="withings", uid="1", extra_data={"access_token": "a1", "refresh_token": "r1"}
+    )
+    get_withings_circuit_breaker().force_close()
+    client = UnifiedHealthDataClient()
+    rejected = MagicMock()
+    rejected.json.return_value = {"status": 401, "error": "invalid_token"}
+    client.session.post = MagicMock(return_value=rejected)
+    locked, release = threading.Event(), threading.Event()
+
+    def hold_the_lock():
+        try:
+            with transaction.atomic():
+                UserSocialAuth.objects.select_for_update().get(pk=social_auth.pk)
+                locked.set()
+                release.wait(timeout=10)
+        finally:
+            connection.close()
+
+    holder = threading.Thread(target=hold_the_lock)
+    holder.start()
+    try:
+        assert locked.wait(timeout=5)
+        set_lock_timeout("100")
+        with (
+            patch("ingestors.api_clients._unified_client", client),
+            patch("ingestors.api_clients.REFRESH_TIMEOUT", (0.05, 0.05)),
+        ):
+            result = HealthDataSyncService().sync_user_health_data("user-1", "withings", [HealthDataType.HEART_RATE])
+    finally:
+        set_lock_timeout("DEFAULT")
+        release.set()
+        holder.join(timeout=10)
+
+    assert result.success is False
+    assert "lock timeout" in " ".join(result.errors)
 
 
 def test_refresh_gives_up_before_the_database_drops_the_row_lock():
@@ -88,5 +140,5 @@ def test_refresh_gives_up_before_the_database_drops_the_row_lock():
         with pytest.raises(TokenExpiredError):
             UnifiedHealthDataClient()._refresh_token(social_auth, Provider.WITHINGS)
 
-    # The database ends the holder's session after 30 s; 10 s of those are for reading a late answer
+    # The holder's transaction has to end soon, and a late answer still has to be read after this
     assert sum(waited) <= 20

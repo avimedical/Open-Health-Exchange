@@ -32,7 +32,7 @@ else:
     FitbitClient = Any  # runtime placeholder for type checking
 
 from django.conf import settings
-from django.db import transaction
+from django.db import OperationalError, connection, transaction
 from social_django.models import UserSocialAuth
 
 from metrics.collectors import metrics
@@ -46,6 +46,8 @@ from .circuit_breaker import (
 from .health_data_constants import DateRange, HealthDataType, MeasurementSource, Provider
 
 logger = logging.getLogger(__name__)
+
+REFRESH_TIMEOUT = (3, 10)  # connect, read
 
 
 @dataclass(slots=True, frozen=True)
@@ -160,6 +162,8 @@ class UnifiedHealthDataClient:
 
             return results
 
+        except OperationalError:
+            raise  # no token lock: the sync has failed, it did not find zero readings
         except Exception as e:
             self.logger.error(f"Health data batch operation failed: {e}")
             # Return empty results for failed operations
@@ -204,6 +208,8 @@ class UnifiedHealthDataClient:
                     provider=provider.value, operation_type=f"{query.data_type.value}_fetch", status="error", duration=0
                 )
                 metrics.record_provider_api_error(provider.value, "api_error")
+                if isinstance(e, OperationalError):
+                    raise
 
         return results
 
@@ -230,7 +236,11 @@ class UnifiedHealthDataClient:
             # Try token refresh once
             try:
                 # One refresh per user: parallel syncs wait here and reuse the rotated token
+                # Outlasts the holder's refresh: every connect attempt and a late answer
+                lock_timeout_ms = int(sum(REFRESH_TIMEOUT) * (self.config["MAX_RETRIES"] + 1) * 1000)
                 with transaction.atomic():
+                    with connection.cursor() as cursor:
+                        cursor.execute(f"SET LOCAL lock_timeout = {lock_timeout_ms}")
                     locked = UserSocialAuth.objects.select_for_update().get(pk=social_auth.pk)
                     if locked.extra_data.get("access_token") == access_token:
                         self._refresh_token(locked, query.provider)
@@ -1469,7 +1479,7 @@ class UnifiedHealthDataClient:
         }
 
         # The caller holds a row lock, so this has to end soon even with connect retries
-        response = self.session.post(token_url, data=data, timeout=(3, 10))
+        response = self.session.post(token_url, data=data, timeout=REFRESH_TIMEOUT)
         response.raise_for_status()
         token_data = response.json()
 
