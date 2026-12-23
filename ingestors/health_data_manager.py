@@ -8,6 +8,7 @@ from datetime import datetime
 from typing import Protocol, cast, runtime_checkable
 
 from django.contrib.auth import get_user_model
+from django.db import OperationalError
 from social_django.models import UserSocialAuth
 
 # Real API clients for Phase 2
@@ -137,6 +138,8 @@ class WithingsHealthDataManager(BaseHealthDataManager):
                 except APIError as e:
                     self.logger.error(f"API error fetching {data_type} from Withings: {e}")
                     # Continue with other data types
+                except OperationalError:
+                    raise
                 except Exception as e:
                     self.logger.error(f"Unexpected error fetching {data_type} from Withings: {e}")
 
@@ -416,6 +419,8 @@ class FitbitHealthDataManager(BaseHealthDataManager):
                 except APIError as e:
                     self.logger.error(f"API error fetching {data_type} from Fitbit: {e}")
                     # Continue with other data types
+                except OperationalError:
+                    raise
                 except Exception as e:
                     self.logger.error(f"Unexpected error fetching {data_type} from Fitbit: {e}")
 

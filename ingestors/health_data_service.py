@@ -119,6 +119,7 @@ class HealthDataSyncService:
             # 5. Handle publishing errors
             if publish_result.get("errors"):
                 result.errors.extend(publish_result["errors"])
+            result.publish_retryable = publish_result.get("retryable", False)
 
             # 6. Determine success
             result.success = len(result.errors or []) == 0 and publish_result.get("success", False)

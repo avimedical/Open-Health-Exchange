@@ -37,6 +37,8 @@ class FHIRClient:
         if not self.base_url.endswith("/"):
             self.base_url += "/"
 
+        self.session = requests.Session()
+
     def _get_headers(self) -> dict[str, str]:
         """Get common headers for FHIR requests"""
         return {
@@ -62,7 +64,7 @@ class FHIRClient:
         url = f"{self.base_url}{resource_type}"
 
         try:
-            response = requests.get(
+            response = self.session.get(
                 url, headers=self._get_headers(), params=params or {}, timeout=settings.FHIR_CLIENT_CONFIG["TIMEOUT"]
             )
             response.raise_for_status()
@@ -85,7 +87,9 @@ class FHIRClient:
         url = f"{self.base_url}{resource_type}/{resource_id}"
 
         try:
-            response = requests.get(url, headers=self._get_headers(), timeout=settings.FHIR_CLIENT_CONFIG["TIMEOUT"])
+            response = self.session.get(
+                url, headers=self._get_headers(), timeout=settings.FHIR_CLIENT_CONFIG["TIMEOUT"]
+            )
             response.raise_for_status()
             return cast(dict[Any, Any], response.json())
         except requests.exceptions.RequestException as e:
@@ -109,7 +113,7 @@ class FHIRClient:
         resource_data["resourceType"] = resource_type
 
         try:
-            response = requests.post(
+            response = self.session.post(
                 url, headers=self._get_headers(), json=resource_data, timeout=settings.FHIR_CLIENT_CONFIG["TIMEOUT"]
             )
             response.raise_for_status()
@@ -139,7 +143,7 @@ class FHIRClient:
         resource_data["id"] = resource_id
 
         try:
-            response = requests.put(
+            response = self.session.put(
                 url, headers=self._get_headers(), json=resource_data, timeout=settings.FHIR_CLIENT_CONFIG["TIMEOUT"]
             )
             response.raise_for_status()
@@ -161,7 +165,9 @@ class FHIRClient:
         url = f"{self.base_url}{resource_type}/{resource_id}"
 
         try:
-            response = requests.delete(url, headers=self._get_headers(), timeout=settings.FHIR_CLIENT_CONFIG["TIMEOUT"])
+            response = self.session.delete(
+                url, headers=self._get_headers(), timeout=settings.FHIR_CLIENT_CONFIG["TIMEOUT"]
+            )
             response.raise_for_status()
         except requests.exceptions.RequestException as e:
             logger.error(f"Error deleting {resource_type}/{resource_id}: {e}")

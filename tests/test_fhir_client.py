@@ -113,7 +113,7 @@ class TestFHIRClientSearch:
             ],
         }
 
-        with patch("publishers.fhir.client.requests.get", return_value=mock_response) as mock_get:
+        with patch("publishers.fhir.client.requests.Session.get", return_value=mock_response) as mock_get:
             result = client.search_resource("Device", {"patient": "Patient/123"})
 
             assert result["total"] == 2
@@ -125,7 +125,7 @@ class TestFHIRClientSearch:
         mock_response = MagicMock()
         mock_response.json.return_value = {"total": 0}
 
-        with patch("publishers.fhir.client.requests.get", return_value=mock_response) as mock_get:
+        with patch("publishers.fhir.client.requests.Session.get", return_value=mock_response) as mock_get:
             client.search_resource("Observation", {"code": "8867-4"})
 
             call_args = mock_get.call_args
@@ -133,7 +133,7 @@ class TestFHIRClientSearch:
 
     def test_search_resource_error(self, client, mock_settings):
         """Test search handles request errors."""
-        with patch("publishers.fhir.client.requests.get") as mock_get:
+        with patch("publishers.fhir.client.requests.Session.get") as mock_get:
             mock_get.side_effect = requests.exceptions.RequestException("Network error")
 
             with pytest.raises(requests.exceptions.RequestException):
@@ -157,7 +157,7 @@ class TestFHIRClientGet:
             "status": "active",
         }
 
-        with patch("publishers.fhir.client.requests.get", return_value=mock_response):
+        with patch("publishers.fhir.client.requests.Session.get", return_value=mock_response):
             result = client.get_resource("Device", "device-123")
 
             assert result["id"] == "device-123"
@@ -165,7 +165,7 @@ class TestFHIRClientGet:
 
     def test_get_resource_error(self, client, mock_settings):
         """Test get handles request errors."""
-        with patch("publishers.fhir.client.requests.get") as mock_get:
+        with patch("publishers.fhir.client.requests.Session.get") as mock_get:
             mock_get.side_effect = requests.exceptions.RequestException("Not found")
 
             with pytest.raises(requests.exceptions.RequestException):
@@ -189,7 +189,7 @@ class TestFHIRClientCreate:
             "status": "active",
         }
 
-        with patch("publishers.fhir.client.requests.post", return_value=mock_response):
+        with patch("publishers.fhir.client.requests.Session.post", return_value=mock_response):
             result = client.create_resource("Device", {"status": "active"})
 
             assert result["id"] == "new-device-123"
@@ -199,7 +199,7 @@ class TestFHIRClientCreate:
         mock_response = MagicMock()
         mock_response.json.return_value = {"id": "1"}
 
-        with patch("publishers.fhir.client.requests.post", return_value=mock_response) as mock_post:
+        with patch("publishers.fhir.client.requests.Session.post", return_value=mock_response) as mock_post:
             client.create_resource("Device", {"status": "active"})
 
             call_args = mock_post.call_args
@@ -211,7 +211,7 @@ class TestFHIRClientCreate:
         mock_error.response = MagicMock()
         mock_error.response.text = "Internal Server Error"
 
-        with patch("publishers.fhir.client.requests.post") as mock_post:
+        with patch("publishers.fhir.client.requests.Session.post") as mock_post:
             mock_post.side_effect = mock_error
 
             with pytest.raises(requests.exceptions.RequestException):
@@ -235,7 +235,7 @@ class TestFHIRClientUpdate:
             "status": "inactive",
         }
 
-        with patch("publishers.fhir.client.requests.put", return_value=mock_response):
+        with patch("publishers.fhir.client.requests.Session.put", return_value=mock_response):
             result = client.update_resource("Device", "device-123", {"status": "inactive"})
 
             assert result["status"] == "inactive"
@@ -245,7 +245,7 @@ class TestFHIRClientUpdate:
         mock_response = MagicMock()
         mock_response.json.return_value = {"id": "device-123"}
 
-        with patch("publishers.fhir.client.requests.put", return_value=mock_response) as mock_put:
+        with patch("publishers.fhir.client.requests.Session.put", return_value=mock_response) as mock_put:
             client.update_resource("Device", "device-123", {"status": "inactive"})
 
             call_args = mock_put.call_args
@@ -258,7 +258,7 @@ class TestFHIRClientUpdate:
         mock_error.response = MagicMock()
         mock_error.response.text = "Conflict"
 
-        with patch("publishers.fhir.client.requests.put") as mock_put:
+        with patch("publishers.fhir.client.requests.Session.put") as mock_put:
             mock_put.side_effect = mock_error
 
             with pytest.raises(requests.exceptions.RequestException):
@@ -278,13 +278,13 @@ class TestFHIRClientDelete:
         mock_response = MagicMock()
         mock_response.status_code = 204
 
-        with patch("publishers.fhir.client.requests.delete", return_value=mock_response):
+        with patch("publishers.fhir.client.requests.Session.delete", return_value=mock_response):
             # Should not raise
             client.delete_resource("Device", "device-123")
 
     def test_delete_resource_error(self, client, mock_settings):
         """Test delete handles request errors."""
-        with patch("publishers.fhir.client.requests.delete") as mock_delete:
+        with patch("publishers.fhir.client.requests.Session.delete") as mock_delete:
             mock_delete.side_effect = requests.exceptions.RequestException("Delete failed")
 
             with pytest.raises(requests.exceptions.RequestException):
@@ -307,7 +307,7 @@ class TestFHIRClientFindByIdentifier:
             "entry": [{"resource": {"id": "device-123", "status": "active"}}],
         }
 
-        with patch("publishers.fhir.client.requests.get", return_value=mock_response):
+        with patch("publishers.fhir.client.requests.Session.get", return_value=mock_response):
             result = client.find_resource_by_identifier("Device", "https://api.withings.com/device-id", "w123")
 
             assert result is not None
@@ -318,7 +318,7 @@ class TestFHIRClientFindByIdentifier:
         mock_response = MagicMock()
         mock_response.json.return_value = {"total": 0, "entry": []}
 
-        with patch("publishers.fhir.client.requests.get", return_value=mock_response):
+        with patch("publishers.fhir.client.requests.Session.get", return_value=mock_response):
             result = client.find_resource_by_identifier("Device", "https://api.withings.com/device-id", "nonexistent")
 
             assert result is None
@@ -328,7 +328,7 @@ class TestFHIRClientFindByIdentifier:
         mock_response = MagicMock()
         mock_response.json.return_value = {"total": 1, "entry": []}
 
-        with patch("publishers.fhir.client.requests.get", return_value=mock_response):
+        with patch("publishers.fhir.client.requests.Session.get", return_value=mock_response):
             result = client.find_resource_by_identifier("Device", "https://api.withings.com/device-id", "w123")
 
             assert result is None
@@ -355,8 +355,8 @@ class TestFHIRClientUpsert:
             "status": "active",
         }
 
-        with patch("publishers.fhir.client.requests.get", return_value=search_response):
-            with patch("publishers.fhir.client.requests.post", return_value=create_response):
+        with patch("publishers.fhir.client.requests.Session.get", return_value=search_response):
+            with patch("publishers.fhir.client.requests.Session.post", return_value=create_response):
                 result = client.upsert_resource(
                     "Device",
                     {"status": "active"},
@@ -382,8 +382,8 @@ class TestFHIRClientUpsert:
             "status": "inactive",
         }
 
-        with patch("publishers.fhir.client.requests.get", return_value=search_response):
-            with patch("publishers.fhir.client.requests.put", return_value=update_response):
+        with patch("publishers.fhir.client.requests.Session.get", return_value=search_response):
+            with patch("publishers.fhir.client.requests.Session.put", return_value=update_response):
                 result = client.upsert_resource(
                     "Device",
                     {"status": "inactive"},
@@ -414,7 +414,7 @@ class TestFHIRClientDeviceAssociations:
             ],
         }
 
-        with patch("publishers.fhir.client.requests.get", return_value=mock_response):
+        with patch("publishers.fhir.client.requests.Session.get", return_value=mock_response):
             result = client.find_active_device_associations("Patient/123", "https://api.withings.com/device-id")
 
             assert len(result) == 2
@@ -425,7 +425,7 @@ class TestFHIRClientDeviceAssociations:
         mock_response = MagicMock()
         mock_response.json.return_value = {"total": 0, "entry": []}
 
-        with patch("publishers.fhir.client.requests.get", return_value=mock_response):
+        with patch("publishers.fhir.client.requests.Session.get", return_value=mock_response):
             result = client.find_active_device_associations("Patient/123", "https://api.withings.com/device-id")
 
             assert len(result) == 0
